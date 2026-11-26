@@ -8,7 +8,7 @@ test('login sessions apply a bounded default TTL', () => {
   assert.equal(createLoginSessionSchema.safeParse({ ttlSeconds: 1801 }).success, false);
 });
 
-test('remote scroll and drag inputs are bounded and navigation keys are allowed', () => {
+test('remote scroll, drag and common keyboard inputs are bounded', () => {
   for (const type of ['wheel', 'mouse']) {
     const command = type === 'wheel' ? { type, x: 0.5, y: 0.5, deltaX: -25.5, deltaY: 120 } : { type, action: 'move', x: 1, y: 0 };
     assert.equal(remoteBrowserCommandSchema.safeParse(command).success, true);
@@ -17,10 +17,20 @@ test('remote scroll and drag inputs are bounded and navigation keys are allowed'
   }
   assert.equal(remoteBrowserCommandSchema.safeParse({ type: 'wheel', x: 0, y: 0, deltaX: 0, deltaY: 4001 }).success, false);
   assert.equal(remoteBrowserCommandSchema.safeParse({ type: 'mouse', action: 'doubleClick', x: 0, y: 0 }).success, false);
+  assert.deepEqual(
+    remoteBrowserCommandSchema.parse({ type: 'mouse', action: 'down', x: 0.5, y: 0.5, button: 'right', clickCount: 2, ctrl: true }),
+    { type: 'mouse', action: 'down', x: 0.5, y: 0.5, button: 'right', clickCount: 2, ctrl: true, alt: false, meta: false, shift: false },
+  );
   assert.equal(remoteBrowserCommandSchema.safeParse({ type: 'release' }).success, true);
-  for (const key of ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'PageUp', 'PageDown', 'Home', 'End']) {
+  for (const key of ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'PageUp', 'PageDown', 'Home', 'End', 'Delete', 'Insert', 'F1', 'F12', 'a', '/']) {
     assert.equal(remoteBrowserCommandSchema.safeParse({ type: 'key', key }).success, true);
   }
+  assert.deepEqual(
+    remoteBrowserCommandSchema.parse({ type: 'key', key: 'z', ctrl: true, shift: true }),
+    { type: 'key', key: 'z', ctrl: true, alt: false, meta: false, shift: true },
+  );
+  assert.equal(remoteBrowserCommandSchema.safeParse({ type: 'clipboard', action: 'copy' }).success, true);
+  assert.equal(remoteBrowserCommandSchema.safeParse({ type: 'clipboard', action: 'paste' }).success, false);
 });
 
 test('remote browser commands only accept normalized input', () => {
@@ -33,12 +43,20 @@ test('remote browser commands only accept normalized input', () => {
     false,
   );
   assert.equal(
-    remoteBrowserCommandSchema.safeParse({ type: 'key', key: 'F12' }).success,
+    remoteBrowserCommandSchema.safeParse({ type: 'key', key: 'NotARealKey' }).success,
     false,
   );
   assert.deepEqual(
     remoteBrowserCommandSchema.parse({ type: 'key', key: 'Tab', shift: true }),
-    { type: 'key', key: 'Tab', shift: true },
+    { type: 'key', key: 'Tab', ctrl: false, alt: false, meta: false, shift: true },
+  );
+  assert.equal(
+    remoteBrowserCommandSchema.safeParse({ type: 'text', text: 'a'.repeat(20_000) }).success,
+    true,
+  );
+  assert.equal(
+    remoteBrowserCommandSchema.safeParse({ type: 'text', text: 'a'.repeat(20_001) }).success,
+    false,
   );
 });
 

@@ -31,6 +31,14 @@ export interface LoginSessionResult {
   status: 'AUTHENTICATED' | 'CLOSED' | 'EXPIRED';
 }
 
+const remoteNamedKeySchema = z.enum([
+  'Backspace', 'Enter', 'Tab', 'Escape', 'Delete', 'Insert', 'Space',
+  'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+  'PageUp', 'PageDown', 'Home', 'End',
+  'F1', 'F2', 'F3', 'F4', 'F5', 'F6',
+  'F7', 'F8', 'F9', 'F10', 'F11', 'F12',
+]);
+
 export const remoteBrowserCommandSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('browserState') }),
   z.object({ type: z.literal('navigate'), url: z.string().max(4096).url().refine(value => { try { const url = new URL(value); return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password; } catch { return false; } }, 'Chỉ hỗ trợ URL HTTP/HTTPS không chứa thông tin đăng nhập') }),
@@ -50,6 +58,12 @@ export const remoteBrowserCommandSchema = z.discriminatedUnion('type', [
     action: z.enum(['down', 'move', 'up']),
     x: z.number().min(0).max(1),
     y: z.number().min(0).max(1),
+    button: z.enum(['left', 'middle', 'right']).default('left'),
+    clickCount: z.number().int().min(1).max(3).default(1),
+    ctrl: z.boolean().default(false),
+    alt: z.boolean().default(false),
+    meta: z.boolean().default(false),
+    shift: z.boolean().default(false),
   }),
   z.object({ type: z.literal('release') }),
   z.object({
@@ -60,12 +74,19 @@ export const remoteBrowserCommandSchema = z.discriminatedUnion('type', [
   }),
   z.object({
     type: z.literal('text'),
-    text: z.string().max(2_000),
+    text: z.string().max(20_000),
   }),
   z.object({
     type: z.literal('key'),
-    key: z.enum(['Backspace', 'Enter', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'PageUp', 'PageDown', 'Home', 'End']),
+    key: z.union([z.string().length(1), remoteNamedKeySchema]),
+    ctrl: z.boolean().default(false),
+    alt: z.boolean().default(false),
+    meta: z.boolean().default(false),
     shift: z.boolean().default(false),
+  }),
+  z.object({
+    type: z.literal('clipboard'),
+    action: z.enum(['copy', 'cut']),
   }),
 ]);
 export type RemoteBrowserCommand = z.infer<

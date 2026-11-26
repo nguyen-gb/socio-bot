@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { BrowserContext, CDPSession, Page } from 'playwright';
 import { withDeadline } from '@socio/browser-runtime';
-import { clickPlatformReloadButton, gotoPlatformPage, hasPlatformErrorSurface, waitForPlatformPageReady } from '@socio/platform-core';
+import type { RemoteBrowserCommand } from '@socio/contracts';
 
 /** One interactive browser context, never tabs from another profile/session. */
 export class RemoteBrowser {
@@ -13,8 +13,11 @@ export class RemoteBrowser {
   private disposed = false;
   private timer?: ReturnType<typeof setInterval>;
   private lastState = '';
+  private statePending = false;
   private listeners = new Map<Page, () => void>();
   private inputViewport = { width: 1280, height: 720 };
+  private viewportRefresh?: Promise<void>;
+  private viewportCheckedAt = 0;
   private onPage = (page: Page) => { this.track(page); void this.run(() => this.activate(page)).catch(() => undefined); };
   constructor(page: Page, private emit: (message: { type: string; [key: string]: unknown }) => void, private release: (cdp: CDPSession) => Promise<void>) { this.context = page.context(); }
   run<T>(work: () => Promise<T>): Promise<T> {
@@ -26,7 +29,9 @@ export class RemoteBrowser {
     for (const tab of this.context.pages()) this.track(tab);
     this.context.on('page', this.onPage);
     await this.activate(page);
-    this.timer = setInterval(() => { void this.run(() => this.state()).catch(() => undefined); }, 1000);
+    // Status polling must never hold up keyboard/mouse input, or accumulate
+    // behind a slow tab title/navigation request.
+    this.timer = setInterval(() => { void this.state().catch(() => undefined); }, 1000);
     this.timer.unref();
   }
   private track(page: Page): string {
@@ -61,15 +66,17 @@ export class RemoteBrowser {
       await page.setViewportSize({ width: 1280, height: 720 });
       this.inputViewport = { width: 1280, height: 720 };
     } else {
-      this.inputViewport = await page.evaluate(() => ({
-        width: Math.max(1, Math.round(window.innerWidth)),
-        height: Math.max(1, Math.round(window.innerHeight)),
-      })).catch(() => ({ width: 1280, height: 720 }));
+      await this.refreshInputViewport(page, true);
     }
     await page.bringToFront();
+    await this.refreshInputViewport(page, true);
     const cdp = await this.context.newCDPSession(page); this.cdp = cdp;
     cdp.on('Page.screencastFrame', event => {
       void cdp.send('Page.screencastFrameAck', { sessionId: event.sessionId }).catch(() => undefined);
+      // A headed Chrome window can finish maximizing after the session starts,
+      // and users can resize it later. Keep input coordinates tied to the live
+      // CSS viewport instead of the one-time startup measurement.
+      void this.refreshInputViewport(page);
       if (!this.disposed && this.cdp === cdp) this.emit({
         type: 'frame',
         tabId: id,
@@ -83,17 +90,36 @@ export class RemoteBrowser {
     await cdp.send('Page.startScreencast', { format: 'jpeg', quality: 72, maxWidth: 1280, maxHeight: 720, everyNthFrame: 1 });
     await this.state(true);
   }
+  private async refreshInputViewport(page: Page, force = false): Promise<void> {
+    if (!force && (Date.now() - this.viewportCheckedAt < 250 || this.viewportRefresh)) return;
+    this.viewportCheckedAt = Date.now();
+    const refresh = page.evaluate(() => ({
+      width: Math.max(1, Math.round(window.innerWidth)),
+      height: Math.max(1, Math.round(window.innerHeight)),
+    })).then(viewport => { this.inputViewport = viewport; }).catch(() => undefined);
+    const tracked = refresh.finally(() => {
+      if (this.viewportRefresh === tracked) this.viewportRefresh = undefined;
+    });
+    this.viewportRefresh = tracked;
+    await tracked;
+  }
   async state(force = false) {
+    if (this.disposed || this.statePending) return;
+    this.statePending = true;
+    const cdp = this.cdp, activeId = this.activeId;
+    try {
     const tabs = await Promise.all([...this.pages].filter(([, p]) => !p.isClosed()).map(async ([id, p]) => ({ id, url: p.url(), title: await withDeadline(p.title(), 1500, 'Title timed out').catch(() => '') })));
-    const history = await this.cdp.send('Page.getNavigationHistory').catch(() => ({ currentIndex: 0, entries: [] }));
+    const history = await withDeadline(cdp.send('Page.getNavigationHistory'), 1500, 'History timed out').catch(() => ({ currentIndex: 0, entries: [] }));
+    if (this.disposed || cdp !== this.cdp || activeId !== this.activeId) return;
     const state = { type: 'browserState', activeTabId: this.activeId, tabs, canGoBack: history.currentIndex > 0, canGoForward: history.currentIndex < history.entries.length - 1 };
     const encoded = JSON.stringify(state);
     if (force || encoded !== this.lastState) { this.lastState = encoded; this.emit(state); }
+    } finally { this.statePending = false; }
   }
   get activePage() { return this.pages.get(this.activeId); }
-  async command(command: { type: string; url?: string; action?: string; tabId?: string }): Promise<boolean> {
+  async command(command: RemoteBrowserCommand): Promise<boolean> {
     const page = this.activePage;
-    if (command.type === 'browserState') { await this.state(true); return true; }
+    if (command.type === 'browserState') { void this.state(true).catch(() => undefined); return true; }
     if (command.type === 'newTab') {
       if (this.pages.size >= 20) throw new Error('Tối đa 20 tab trong một phiên');
       await this.activate(await this.context.newPage());
@@ -107,26 +133,32 @@ export class RemoteBrowser {
         await target.close({ runBeforeUnload: false });
       }
     } else if (command.type === 'navigate' && page) {
-      await gotoPlatformPage(page, command.url!, undefined, { timeoutMs: 20000 });
+      // Interactive navigation has no campaign settle/retry delay. Dispatch
+      // without waiting for page load; the live stream shows loading normally.
+      const result = await this.cdp.send('Page.navigate', { url: command.url });
+      if (result.errorText) throw new Error(result.errorText);
     } else if (command.type === 'navigation' && page) {
-      const options = { waitUntil: 'domcontentloaded' as const, timeout: 20000 };
       if (command.action === 'reload') {
-        if (!await clickPlatformReloadButton(page, { timeoutMs: 20000 })) throw new Error('Trang không tải được sau khi click Reload');
+        await this.cdp.send('Page.reload');
       } else {
-        try {
-          if (command.action === 'back') await page.goBack(options);
-          else await page.goForward(options);
-          await waitForPlatformPageReady(page, { timeoutMs: 20000 });
-          if (await hasPlatformErrorSurface(page)
-            && !await clickPlatformReloadButton(page, { timeoutMs: 20000 })) {
-            throw new Error('Trang không tải được sau khi reload');
-          }
-        } catch (error) {
-          if (!await clickPlatformReloadButton(page, { timeoutMs: 20000 })) throw error;
-        }
+        const history = await this.cdp.send('Page.getNavigationHistory');
+        const entry = history.entries[history.currentIndex + (command.action === 'back' ? -1 : 1)];
+        if (entry) await this.cdp.send('Page.navigateToHistoryEntry', { entryId: entry.id });
       }
+    } else if (command.type === 'clipboard' && page) {
+      const selectedText = await page.evaluate(() => {
+        const active = document.activeElement;
+        if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
+          const start = active.selectionStart;
+          const end = active.selectionEnd;
+          if (start !== null && end !== null && end > start) return active.value.slice(start, end);
+        }
+        return window.getSelection()?.toString() ?? '';
+      }).catch(() => '');
+      await page.keyboard.press(`${process.platform === 'darwin' ? 'Meta' : 'Control'}+${command.action === 'copy' ? 'C' : 'X'}`);
+      this.emit({ type: 'clipboard', action: command.action, text: selectedText });
     } else return false;
-    await this.state(true); return true;
+    void this.state(true).catch(() => undefined); return true;
   }
   async dispose() {
     this.disposed = true; clearInterval(this.timer);

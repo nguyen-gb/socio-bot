@@ -36,7 +36,9 @@ async function main() {
     const viewport = ui.getByRole('application');
     await viewport.locator('img').waitFor({ timeout: 10000 });
     await viewport.scrollIntoViewIfNeeded();
-    const rect = await viewport.boundingBox(); assert.ok(rect);
+    // The JPEG may be letterboxed inside the viewport. Target its painted
+    // surface, just like the actual remote pointer mapping.
+    const rect = await viewport.locator('img').boundingBox(); assert.ok(rect);
     const point = (x: number, y: number) => ({ x: rect.x + x / 1280 * rect.width, y: rect.y + y / 720 * rect.height });
     const move = async (x: number, y: number) => { const p = point(x, y); await ui.mouse.move(p.x, p.y); };
     const wait = async (fn: () => boolean, label: string) => { try { await remote.waitForFunction(fn, undefined, { timeout: 5000 }); } catch { throw new Error(label); } };

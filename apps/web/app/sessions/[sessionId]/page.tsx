@@ -7,7 +7,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { Icon } from '../../ui';
 import { StatusTag } from '../../admin-ui';
-import { RemoteViewport } from '../remote-viewport';
+import { RemoteViewport, sendRemoteText } from '../remote-viewport';
+import { RemoteFrame, type RemoteFrameHandle } from '../remote-frame';
 import { useToast, useToastError, useToastNotice } from '../../toast';
 
 interface LoginSession {
@@ -25,9 +26,12 @@ interface FrameMessage {
   data: string;
   width: number;
   height: number;
+  inputWidth?: number;
+  inputHeight?: number;
   tabId?: string;
 }
 interface BrowserState { type: 'browserState'; activeTabId: string; tabs: Array<{ id: string; title: string; url: string }>; canGoBack: boolean; canGoForward: boolean }
+interface ClipboardMessage { type: 'clipboard'; action: 'copy' | 'cut'; text: string }
 
 async function getSession(id: string): Promise<LoginSession> {
   const response = await fetch(`/api/login-sessions/${encodeURIComponent(id)}`, {
@@ -53,7 +57,10 @@ export default function LoginSessionPage() {
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
-  const [frame, setFrame] = useState<string>();
+  const [frame, setFrame] = useState(false);
+  const frameView = useRef<RemoteFrameHandle>(null);
+  const frameReady = useCallback(() => setFrame(true), []);
+  const [frameInputSize, setFrameInputSize] = useState<{ width: number; height: number }>();
   const [connection, setConnection] = useState('waiting');
   const [text, setText] = useState('');
   const setActionError = useToastError();
@@ -120,23 +127,37 @@ export default function LoginSessionPage() {
     socket.onmessage = (event) => {
       if (disposed || closeRequestedRef.current) return;
       try {
-        const payload = JSON.parse(String(event.data)) as FrameMessage | BrowserState | { type: string; activeTabId?: string; message?: string };
+        const payload = JSON.parse(String(event.data)) as FrameMessage | BrowserState | ClipboardMessage | { type: string; activeTabId?: string; message?: string };
         if (payload.type === 'tabChanging') {
-          activeTab.current = payload.activeTabId; setFrame(undefined);
+          activeTab.current = payload.activeTabId; frameView.current?.clear(); setFrame(false); setFrameInputSize(undefined);
         }
         if (payload.type === 'browserState') {
           const state = payload as BrowserState;
-          if (activeTab.current && activeTab.current !== state.activeTabId) setFrame(undefined);
+          if (activeTab.current && activeTab.current !== state.activeTabId) { frameView.current?.clear(); setFrame(false); }
           activeTab.current = state.activeTabId;
           setBrowserState(state);
           if (!addressFocused.current) setAddress(state.tabs.find(tab => tab.id === state.activeTabId)?.url ?? '');
         }
-        if (payload.type === 'commandError') setActionError(payload.message);
+        if (payload.type === 'commandError') toast.error(payload.message ?? 'Thao tác remote thất bại', 'remote-command-error');
+        if (payload.type === 'clipboard') {
+          const clipboard = payload as ClipboardMessage;
+          if (clipboard.text) {
+            void navigator.clipboard.writeText(clipboard.text)
+              .then(() => toast.success(clipboard.action === 'cut' ? 'Đã cắt nội dung vào clipboard.' : 'Đã sao chép nội dung vào clipboard.'))
+              .catch(() => setActionError('Browser không cho phép ghi clipboard. Hãy cấp quyền clipboard cho trang Socio.'));
+          } else {
+            toast.info('Không có văn bản nào đang được chọn trong trình duyệt từ xa.');
+          }
+        }
         if (payload.type === 'frame') {
           const incoming = payload as FrameMessage;
           if (!incoming.tabId || !activeTab.current || incoming.tabId === activeTab.current) {
             activeTab.current = incoming.tabId ?? activeTab.current;
-            setFrame(`data:image/jpeg;base64,${incoming.data}`);
+            if (incoming.inputWidth && incoming.inputHeight) {
+              const width = incoming.inputWidth, height = incoming.inputHeight;
+              setFrameInputSize(previous => previous?.width === width && previous.height === height ? previous : { width, height });
+            }
+            frameView.current?.push(incoming.data);
           }
         }
       } catch {
@@ -196,6 +217,25 @@ export default function LoginSessionPage() {
       addressFocused.current = false;
       control({ type: 'navigate', url: url.href });
     } catch { setActionError('Nhập địa chỉ HTTP/HTTPS hợp lệ, không chứa username/password.'); }
+  };
+
+  const pasteClipboard = async () => {
+    setActionError(undefined);
+    try {
+      if (!navigator.clipboard?.readText) throw new Error('Trình duyệt không hỗ trợ đọc clipboard trực tiếp. Hãy bấm vào màn hình remote rồi nhấn Ctrl+V.');
+      const clipboardText = await navigator.clipboard.readText();
+      if (!clipboardText) {
+        toast.info('Clipboard không có nội dung văn bản.');
+        return;
+      }
+      const result = sendRemoteText(send, clipboardText);
+      if (result.truncated) toast.warning('Nội dung clipboard quá dài; đã dán 100.000 ký tự đầu tiên.');
+      else toast.success('Đã dán nội dung vào trình duyệt từ xa.');
+    } catch (error) {
+      setActionError(error instanceof Error && error.message
+        ? error.message
+        : 'Không đọc được clipboard. Hãy cho phép quyền clipboard hoặc bấm vào màn hình remote rồi nhấn Ctrl+V.');
+    }
   };
 
   const closeSession = async () => {
@@ -284,10 +324,9 @@ export default function LoginSessionPage() {
           </form>
           <Tooltip title="Kết nối lại màn hình"><Button aria-label="Kết nối lại màn hình" type="text" icon={<Icon name="test" />} onClick={() => setConnectionAttempt(value => value + 1)} disabled={terminal || stopping} /></Tooltip>
         </div>
-        <RemoteViewport enabled={connected && Boolean(frame)} send={send}>
-          {terminal ? <div className="browser-loading"><Icon name="close" size={32} /><strong>Phiên trình duyệt đã kết thúc</strong><small>Mở phiên mới từ Profiles để tiếp tục.</small></div> : session.error ? <div className="browser-loading"><strong>Không thể tải phiên trình duyệt</strong><small>Kiểm tra kết nối hoặc quay về Profiles.</small></div> : frame ? (
-            <img src={frame} alt="Khung hình browser trực tiếp" draggable={false} />
-          ) : (
+        <RemoteViewport enabled={connected && Boolean(frame)} inputSize={frameInputSize} send={send}>
+          {!terminal && !session.error ? <RemoteFrame ref={frameView} onReady={frameReady} /> : null}
+          {terminal ? <div className="browser-loading"><Icon name="close" size={32} /><strong>Phiên trình duyệt đã kết thúc</strong><small>Mở phiên mới từ Profiles để tiếp tục.</small></div> : session.error ? <div className="browser-loading"><strong>Không thể tải phiên trình duyệt</strong><small>Kiểm tra kết nối hoặc quay về Profiles.</small></div> : frame ? null : (
             <div className="browser-loading">
               <Spin size="large" />
               <strong>{session.data?.status === 'STARTING' ? 'Đang khởi động Chromium...' : 'Đang chờ khung hình đầu tiên...'}</strong>
@@ -296,7 +335,7 @@ export default function LoginSessionPage() {
           )}
         </RemoteViewport>
         <div className="remote-actions">
-        <div className="remote-actions-heading"><strong>Điều khiển nhanh</strong><span>Cuộn hoặc kéo trực tiếp trên màn hình · Bấm vào trang để dùng bàn phím</span></div>
+        <div className="remote-actions-heading"><strong>Điều khiển nhanh</strong><span>Hỗ trợ Ctrl+A/C/V/X/Z/Y/F, phím điều hướng, Delete, Insert và F1–F12</span></div>
         <Flex gap={8} className="remote-input" wrap="wrap">
           <Input
             aria-label="Nội dung gửi vào trình duyệt"
@@ -314,6 +353,7 @@ export default function LoginSessionPage() {
             send({ type: 'text', text });
             setText('');
           }}>Gửi</Button>
+          <Button disabled={!connected} onClick={() => void pasteClipboard()}>Dán clipboard</Button>
           {(['Tab', 'Enter', 'Backspace', 'Escape'] as const).map((key) => (
             <Button key={key} disabled={!connected} onClick={() => send({ type: 'key', key })}>{key}</Button>
           ))}

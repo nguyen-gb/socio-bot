@@ -351,7 +351,7 @@ code { padding: 4px 7px; border: 1px solid var(--line); border-radius: 5px; back
 .browser-address { flex: 1; min-width: 0; margin: 0 8px; padding: 7px 12px; border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .browser-viewport { display: grid; place-items: center; width: 100%; overflow: hidden; aspect-ratio: 16 / 9; outline: none; background: #242b26; cursor: default; touch-action: none; user-select: none; }
 .browser-viewport:focus-visible { outline: 3px solid #89b9a8; outline-offset: -3px; }
-.browser-viewport img { display: block; width: 100%; height: 100%; object-fit: contain; user-select: none; min-height: 0; }
+.browser-viewport img { display: block; width: auto; height: auto; max-width: 100%; max-height: 100%; object-fit: contain; user-select: none; min-width: 0; min-height: 0; }
 .browser-loading { display: flex; flex-direction: column; align-items: center; gap: 12px; color: #edf2e7; font-size: 13px; }
 .browser-loading small { color: #a2afa4; font-size: 11px; }
 .browser-card .remote-actions { padding: 18px 20px 20px; background: #fafbf9; border-top: 1px solid var(--line); }

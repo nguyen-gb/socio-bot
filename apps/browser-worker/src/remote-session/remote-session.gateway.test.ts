@@ -3,6 +3,72 @@ import test from 'node:test';
 import WebSocket from 'ws';
 import { signRemoteSessionToken } from '@socio/remote-session-auth';
 import { RemoteSessionGateway } from './remote-session.gateway';
+import { LatestFrame } from './latest-frame';
+import { RemoteBrowser } from './remote-browser';
+
+test('a slow receiver gets the newest pending frame and still gets the final static frame', async () => {
+  const delivered: string[] = [];
+  let finish!: () => void;
+  const writer = new LatestFrame(frame => {
+    delivered.push(frame);
+    return new Promise<void>(resolve => { finish = resolve; });
+  });
+  writer.offer('first');
+  for (let index = 0; index < 100; index++) writer.offer(`frame-${index}`);
+  assert.deepEqual(delivered, ['first']);
+  finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(delivered, ['first', 'frame-99']);
+  writer.offer('old-tab-pending');
+  writer.clear();
+  finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(delivered.length, 2);
+  writer.close();
+  writer.offer('closed');
+  assert.equal(delivered.length, 2);
+});
+
+test('slow title polling does not block remote input; interactive navigation uses no campaign waits', async () => {
+  let finishTitle!: (title: string) => void;
+  const title = new Promise<string>(resolve => { finishTitle = resolve; });
+  const calls: string[] = [];
+  const page = { context: () => ({}), isClosed: () => false, url: () => 'https://fixture.test/', title: () => title };
+  const browser = new RemoteBrowser(page as never, () => {}, async () => {});
+  browser.pages.set('tab', page as never);
+  browser.activeId = 'tab';
+  browser.cdp = { send: async (method: string) => {
+    calls.push(method);
+    return method === 'Page.getNavigationHistory' ? { currentIndex: 1, entries: [{ id: 10 }, { id: 11 }] } : {};
+  } } as never;
+  const status = browser.state();
+  try {
+    await browser.run(() => browser.command({ type: 'browserState' }));
+    await browser.run(() => browser.command({ type: 'navigate', url: 'https://fixture.test/next' }));
+    await browser.run(() => browser.command({ type: 'navigation', action: 'reload' }));
+    await browser.run(() => browser.command({ type: 'navigation', action: 'back' }));
+    assert.deepEqual(calls, ['Page.navigate', 'Page.reload', 'Page.getNavigationHistory', 'Page.navigateToHistoryEntry']);
+  } finally { finishTitle('fixture'); await status; }
+});
+
+test('consecutive queued moves collapse without crossing a mouse-up or tab boundary', async () => {
+  const gateway = new RemoteSessionGateway(relayConfig(39128) as never);
+  const events: any[] = [];
+  let unblock!: () => void;
+  let tail = new Promise<void>(resolve => { unblock = resolve; });
+  const registered = { clients: new Set(), browser: {
+    activeId: 'tab', cdp: { send: async (_: string, params: unknown) => { events.push(params); } },
+    command: async () => false,
+    run: (work: () => Promise<void>) => { tail = tail.then(work); return tail; },
+  } };
+  const send = (action: string, x: number, targetTabId = 'tab') => (gateway as any).dispatchSession(registered, JSON.stringify({ type: 'mouse', action, x, y: 0.5, targetTabId }));
+  const jobs = [send('down', 0), send('move', 0.1), send('move', 0.2), send('move', 0.3), send('up', 0.4), send('move', 0.5), send('move', 0.6, 'stale-tab')];
+  unblock();
+  await Promise.all(jobs);
+  assert.deepEqual(events.map(event => [event.type, event.x]), [
+    ['mousePressed', 0], ['mouseMoved', 384], ['mouseReleased', 512], ['mouseMoved', 640],
+  ]);
+});
 
 test('remote input preserves drag order, bounds edge coordinates and safely releases a held button', async () => {
   const gateway = new RemoteSessionGateway(relayConfig(39128) as never);
@@ -10,19 +76,28 @@ test('remote input preserves drag order, bounds edge coordinates and safely rele
   const cdp = { send: async (method: string, params: any) => { await new Promise(resolve => setTimeout(resolve, 2)); calls.push({ method, params }); } };
   const queue = (command: object) => (gateway as any).queueCommand(cdp, JSON.stringify(command));
   await Promise.all([
-    queue({ type: 'mouse', action: 'down', x: 1, y: 1 }),
-    queue({ type: 'mouse', action: 'move', x: 0.5, y: 0.5 }),
+    queue({ type: 'mouse', action: 'down', x: 1, y: 1, button: 'right', clickCount: 2, ctrl: true }),
+    queue({ type: 'mouse', action: 'move', x: 0.5, y: 0.5, button: 'right', clickCount: 2, ctrl: true }),
     queue({ type: 'release' }),
     queue({ type: 'release' }),
     queue({ type: 'wheel', x: 0.25, y: 0.5, deltaX: 20, deltaY: -120 }),
+    queue({ type: 'text', text: 'nội dung clipboard' }),
     queue({ type: 'key', key: 'PageDown' }),
+    queue({ type: 'key', key: 'z', ctrl: true, shift: true }),
     queue({ type: 'mouse', action: 'move', x: -1, y: 0 }),
   ]);
-  assert.deepEqual(calls.map(call => call.params.type), ['mousePressed', 'mouseMoved', 'mouseReleased', 'mouseWheel', 'rawKeyDown', 'keyUp']);
-  assert.deepEqual(calls.slice(0, 3).map(call => call.params.buttons), [1, 1, 0]);
+  assert.deepEqual(calls.map(call => call.params.type), ['mousePressed', 'mouseMoved', 'mouseReleased', 'mouseWheel', undefined, 'rawKeyDown', 'keyUp', 'rawKeyDown', 'keyUp']);
+  assert.deepEqual(calls.slice(0, 3).map(call => call.params.buttons), [2, 2, 0]);
+  assert.deepEqual(calls.slice(0, 3).map(call => call.params.button), ['right', 'right', 'right']);
+  assert.equal(calls[0]!.params.clickCount, 2);
+  assert.equal(calls[0]!.params.modifiers, 2);
   assert.equal(calls[0]!.params.x, 1279); assert.equal(calls[0]!.params.y, 719);
   assert.equal(calls[3]!.params.x, 320); assert.equal(calls[3]!.params.deltaY, -120);
-  assert.equal(calls[4]!.params.windowsVirtualKeyCode, 34);
+  assert.equal(calls[4]!.method, 'Input.insertText'); assert.equal(calls[4]!.params.text, 'nội dung clipboard');
+  assert.equal(calls[5]!.params.windowsVirtualKeyCode, 34);
+  assert.equal(calls[7]!.params.code, 'KeyZ');
+  assert.equal(calls[7]!.params.windowsVirtualKeyCode, 90);
+  assert.equal(calls[7]!.params.modifiers, 10);
 });
 
 test('remote session gateway exposes health and rejects unsigned sockets', async () => {
@@ -88,7 +163,7 @@ test('remote session relay moves commands and frames across worker gateways', as
     },
     async detach() {},
   };
-  const page = { context: () => ({ newCDPSession: async () => cdp, pages: () => [page], on: () => {}, off: () => {} }), on: () => {}, off: () => {}, url: () => 'about:blank', title: async () => 'Fixture', isClosed: () => false, setViewportSize: async () => {}, bringToFront: async () => {} };
+  const page = { context: () => ({ newCDPSession: async () => cdp, pages: () => [page], on: () => {}, off: () => {} }), on: () => {}, off: () => {}, url: () => 'about:blank', title: async () => 'Fixture', isClosed: () => false, setViewportSize: async () => {}, bringToFront: async () => {}, evaluate: async () => ({ width: 1280, height: 720 }) };
   await owner.start();
   await edge.start();
   await owner.register(sessionId, page as never);

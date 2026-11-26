@@ -9,11 +9,15 @@ import Redis from 'ioredis';
 import { withDeadline } from '@socio/browser-runtime';
 import type { WorkerEnvironment } from '../config/environment';
 import { RemoteBrowser } from './remote-browser';
+import { LatestFrame } from './latest-frame';
 
 interface RegisteredSession {
   browser: RemoteBrowser;
   clients: Set<WebSocket>;
   latestFrame?: string;
+  lastCommandError?: { message: string; at: number };
+  relayFrames?: LatestFrame;
+  pendingMove?: { raw: string; targetTabId?: string };
 }
 
 interface InputViewport {
@@ -28,7 +32,7 @@ const SESSION_PROTOCOL_PREFIX = 'socio-remote.';
 @Injectable()
 export class RemoteSessionGateway implements OnModuleDestroy {
   private readonly inputQueues = new WeakMap<CDPSession, Promise<void>>();
-  private readonly mouseStates = new WeakMap<CDPSession, { x: number; y: number; down: boolean }>();
+  private readonly mouseStates = new WeakMap<CDPSession, { x: number; y: number; down: boolean; button: 'left' | 'middle' | 'right'; clickCount: number }>();
   private readonly inputViewports = new WeakMap<CDPSession, InputViewport>();
   private readonly sessions = new Map<string, RegisteredSession>();
   private readonly port: number;
@@ -40,6 +44,21 @@ export class RemoteSessionGateway implements OnModuleDestroy {
   private publisher?: Redis;
   private subscriber?: Redis;
   private readonly relayedClients = new Map<string, Set<WebSocket>>();
+  private readonly frameWriters = new WeakMap<WebSocket, LatestFrame>();
+
+  private sendFrame(client: WebSocket, frame: string) {
+    if (client.readyState !== WebSocket.OPEN) return;
+    let writer = this.frameWriters.get(client);
+    if (!writer) {
+      writer = new LatestFrame(data => new Promise<void>((resolve, reject) => {
+        if (client.readyState !== WebSocket.OPEN) { resolve(); return; }
+        client.send(data, error => error ? reject(error) : resolve());
+      }));
+      this.frameWriters.set(client, writer);
+      client.once('close', () => writer!.close());
+    }
+    writer.offer(frame);
+  }
 
   constructor(config: ConfigService<WorkerEnvironment, true>) {
     this.port = config.get('remoteSessionPort', { infer: true });
@@ -102,18 +121,26 @@ export class RemoteSessionGateway implements OnModuleDestroy {
 
     let browser!: RemoteBrowser;
     browser = new RemoteBrowser(page, message => {
-      if (message['type'] === 'tabChanging') registered.latestFrame = undefined;
+      if (message['type'] === 'tabChanging') {
+        registered.latestFrame = undefined;
+        registered.relayFrames?.clear();
+        for (const client of registered.clients) this.frameWriters.get(client)?.clear();
+      }
       const encoded = JSON.stringify(message);
       if (message['type'] === 'frame') {
         registered.latestFrame = encoded;
         const width = typeof message['inputWidth'] === 'number' ? message['inputWidth'] : undefined;
         const height = typeof message['inputHeight'] === 'number' ? message['inputHeight'] : undefined;
         if (width && height) this.inputViewports.set(browser.cdp, { width, height });
+        for (const client of registered.clients) this.sendFrame(client, encoded);
+        registered.relayFrames?.offer(encoded);
+        return;
       }
       for (const client of registered.clients) if (client.readyState === WebSocket.OPEN) client.send(encoded);
       void this.publisher?.publish(relayChannel(sessionId, 'output'), encoded);
     }, cdp => this.queueCommand(cdp, '{"type":"release"}'));
-    const registered: RegisteredSession = { browser, clients: new Set() };
+    const registered: RegisteredSession = { browser, clients: new Set(),
+      relayFrames: this.publisher ? new LatestFrame(frame => this.publisher!.publish(relayChannel(sessionId, 'output'), frame)) : undefined };
     this.sessions.set(sessionId, registered);
     await this.subscriber?.subscribe(relayChannel(sessionId, 'input'));
     await browser.start(page);
@@ -129,6 +156,7 @@ export class RemoteSessionGateway implements OnModuleDestroy {
   async unregister(sessionId: string): Promise<void> {
     const registered = this.sessions.get(sessionId);
     if (registered) {
+      registered.relayFrames?.close();
       this.sessions.delete(sessionId);
       await this.subscriber?.unsubscribe(relayChannel(sessionId, 'input'));
       for (const client of registered.clients) {
@@ -196,7 +224,7 @@ export class RemoteSessionGateway implements OnModuleDestroy {
         height: VIEWPORT_HEIGHT,
       }),
     );
-    if (registered.latestFrame) socket.send(registered.latestFrame);
+    if (registered.latestFrame) this.sendFrame(socket, registered.latestFrame);
     void this.dispatchSession(registered, '{"type":"browserState"}');
     socket.on('close', () => {
       registered.clients.delete(socket);
@@ -252,9 +280,15 @@ export class RemoteSessionGateway implements OnModuleDestroy {
       if (local) await this.dispatchSession(local, message);
       return;
     }
+    const output = JSON.parse(message) as { type: string };
     for (const client of this.relayedClients.get(sessionId) ?? []) {
       if (client.readyState === WebSocket.OPEN) {
-        if (JSON.parse(message).type === 'sessionClosed') client.close(1000, 'Session closed');
+        if (output.type === 'sessionClosed') client.close(1000, 'Session closed');
+        else if (output.type === 'frame') this.sendFrame(client, message);
+        else if (output.type === 'tabChanging') {
+          this.frameWriters.get(client)?.clear();
+          client.send(message);
+        }
         else client.send(message);
       }
     }
@@ -264,19 +298,45 @@ export class RemoteSessionGateway implements OnModuleDestroy {
     try {
       const payload = JSON.parse(raw);
       const parsed = remoteBrowserCommandSchema.safeParse(payload);
-      if (!parsed.success) throw new Error('Lệnh không hợp lệ; địa chỉ phải là HTTP/HTTPS');
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const command = payload && typeof payload === 'object' && 'type' in payload
+          ? String((payload as { type?: unknown }).type ?? 'không xác định')
+          : 'không xác định';
+        const location = issue?.path.length ? ` tại ${issue.path.join('.')}` : '';
+        throw new Error(`Lệnh ${command} không hợp lệ${location}: ${issue?.message ?? 'payload không đúng định dạng'}`);
+      }
+      // Replace consecutive queued pointer moves, but never reorder them
+      // across down/up, wheel, keys, navigation or a tab switch.
+      const moving = parsed.data.type === 'mouse' && parsed.data.action === 'move';
+      if (moving && registered.pendingMove && registered.pendingMove.targetTabId === payload.targetTabId) {
+        registered.pendingMove.raw = raw;
+        return;
+      }
+      const pendingMove = moving ? { raw, targetTabId: payload.targetTabId as string | undefined } : undefined;
+      registered.pendingMove = pendingMove;
       await registered.browser.run(async () => {
+        if (pendingMove) {
+          if (registered.pendingMove === pendingMove) registered.pendingMove = undefined;
+          if (pendingMove.targetTabId && pendingMove.targetTabId !== registered.browser.activeId) return;
+          await this.queueCommand(registered.browser.cdp, pendingMove.raw);
+          return;
+        }
         // A click queued for the previous tab must never reach the new tab.
         if (payload.targetTabId && payload.targetTabId !== registered.browser.activeId && parsed.data.type !== 'release') return;
         if (!(await registered.browser.command(parsed.data))) await this.queueCommand(registered.browser.cdp, raw);
         if (parsed.data.type === 'browserState' && registered.latestFrame) {
-          for (const client of registered.clients) if (client.readyState === WebSocket.OPEN) client.send(registered.latestFrame);
-          const id = [...this.sessions].find(([, value]) => value === registered)?.[0];
-          if (id) await this.publisher?.publish(relayChannel(id, 'output'), registered.latestFrame);
+          for (const client of registered.clients) this.sendFrame(client, registered.latestFrame);
+          registered.relayFrames?.offer(registered.latestFrame);
         }
       });
     } catch (error) {
-      const message = JSON.stringify({ type: 'commandError', message: error instanceof Error ? error.message.split('\n')[0] : 'Thao tác thất bại' });
+      const errorText = error instanceof Error ? (error.message.split('\n')[0] ?? 'Thao tác thất bại') : 'Thao tác thất bại';
+      const now = Date.now();
+      const lastError = registered.lastCommandError;
+      if (lastError?.message === errorText && now - lastError.at < 3_000) return;
+      registered.lastCommandError = { message: errorText, at: now };
+      const message = JSON.stringify({ type: 'commandError', message: errorText });
       for (const client of registered.clients) if (client.readyState === WebSocket.OPEN) client.send(message);
       const id = [...this.sessions].find(([, value]) => value === registered)?.[0];
       if (id) await this.publisher?.publish(relayChannel(id, 'output'), message);
@@ -303,12 +363,12 @@ export class RemoteSessionGateway implements OnModuleDestroy {
 
     const command = parsed.data;
     const viewport = this.inputViewports.get(cdp) ?? { width: VIEWPORT_WIDTH, height: VIEWPORT_HEIGHT };
-    const mouse = this.mouseStates.get(cdp) ?? { x: 0, y: 0, down: false };
+    const mouse = this.mouseStates.get(cdp) ?? { x: 0, y: 0, down: false, button: 'left' as const, clickCount: 1 };
     this.mouseStates.set(cdp, mouse);
     if (command.type === 'release') {
       if (mouse.down) {
         mouse.down = false;
-        await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: mouse.x, y: mouse.y, button: 'left', buttons: 0, clickCount: 1 });
+        await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: mouse.x, y: mouse.y, button: mouse.button, buttons: 0, clickCount: mouse.clickCount });
       }
       return;
     }
@@ -318,12 +378,20 @@ export class RemoteSessionGateway implements OnModuleDestroy {
       if (command.type === 'wheel') {
         await cdp.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: mouse.x, y: mouse.y, deltaX: command.deltaX, deltaY: command.deltaY, modifiers: 0 });
       } else {
-        if (command.action === 'down') mouse.down = true;
+        if (command.action === 'down') {
+          mouse.down = true;
+          mouse.button = command.button;
+          mouse.clickCount = command.clickCount;
+        }
         if (command.action === 'up') mouse.down = false;
+        const button = command.action === 'move' && !mouse.down ? 'none' : mouse.button;
+        const buttons = mouse.down ? mouseButtonMask(mouse.button) : 0;
+        const modifiers = (command.alt ? 1 : 0) | (command.ctrl ? 2 : 0) | (command.meta ? 4 : 0) | (command.shift ? 8 : 0);
         await cdp.send('Input.dispatchMouseEvent', {
           type: command.action === 'down' ? 'mousePressed' : command.action === 'up' ? 'mouseReleased' : 'mouseMoved',
-          x: mouse.x, y: mouse.y, button: command.action === 'move' && !mouse.down ? 'none' : 'left',
-          buttons: mouse.down ? 1 : 0, clickCount: command.action === 'move' ? 0 : 1,
+          x: mouse.x, y: mouse.y, button,
+          buttons, clickCount: command.action === 'move' ? 0 : mouse.clickCount,
+          modifiers,
         });
       }
       return;
@@ -354,19 +422,20 @@ export class RemoteSessionGateway implements OnModuleDestroy {
     }
 
     if (command.type !== 'key') return;
-    const keyCode = keyCodeFor(command.key);
-    const modifiers = command.shift ? 8 : 0;
+    const key = command.key === 'Space' ? ' ' : command.key;
+    const keyCode = keyCodeFor(key);
+    const modifiers = (command.alt ? 1 : 0) | (command.ctrl ? 2 : 0) | (command.meta ? 4 : 0) | (command.shift ? 8 : 0);
     await cdp.send('Input.dispatchKeyEvent', {
       type: 'rawKeyDown',
-      key: command.key,
-      code: command.key,
+      key,
+      code: codeFor(key),
       windowsVirtualKeyCode: keyCode,
       modifiers,
     });
     await cdp.send('Input.dispatchKeyEvent', {
       type: 'keyUp',
-      key: command.key,
-      code: command.key,
+      key,
+      code: codeFor(key),
       windowsVirtualKeyCode: keyCode,
       modifiers,
     });
@@ -377,6 +446,29 @@ function relayChannel(sessionId: string, direction: 'input' | 'output'): string 
   return `socio:remote:${sessionId}:${direction}`;
 }
 
+function mouseButtonMask(button: 'left' | 'middle' | 'right'): number {
+  return { left: 1, right: 2, middle: 4 }[button];
+}
+
 function keyCodeFor(key: string): number {
-  return { Backspace: 8, Tab: 9, Enter: 13, Escape: 27, PageUp: 33, PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40 }[key] ?? 0;
+  const named: Record<string, number> = {
+    Backspace: 8, Tab: 9, Enter: 13, Escape: 27, ' ': 32, PageUp: 33,
+    PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38,
+    ArrowRight: 39, ArrowDown: 40, Insert: 45, Delete: 46,
+  };
+  if (named[key] !== undefined) return named[key];
+  if (/^F(?:[1-9]|1[0-2])$/.test(key)) return 111 + Number(key.slice(1));
+  if (/^[a-z]$/i.test(key)) return key.toUpperCase().charCodeAt(0);
+  if (/^[0-9]$/.test(key)) return key.charCodeAt(0);
+  return 0;
+}
+
+function codeFor(key: string): string {
+  if (/^[a-z]$/i.test(key)) return `Key${key.toUpperCase()}`;
+  if (/^[0-9]$/.test(key)) return `Digit${key}`;
+  return {
+    ' ': 'Space', '-': 'Minus', '=': 'Equal', '[': 'BracketLeft', ']': 'BracketRight',
+    '\\': 'Backslash', ';': 'Semicolon', "'": 'Quote', ',': 'Comma', '.': 'Period',
+    '/': 'Slash', '`': 'Backquote',
+  }[key] ?? key;
 }
