@@ -1,9 +1,7 @@
 import { Injectable } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
 import type { ProxyCheckResult, ProxyCheckWorkflowInput } from '@socio/contracts';
 import { resolveProxyLocale, type RuntimeProxy } from '@socio/browser-runtime';
 import { chromium } from 'playwright';
-import type { WorkerEnvironment } from '../config/environment';
 import { PrismaService } from '../database/prisma.service';
 import { SecretsService } from '../secrets/secrets.service';
 
@@ -12,7 +10,6 @@ export class ProxyCheckActivities {
   constructor(
     private readonly prisma: PrismaService,
     private readonly secrets: SecretsService,
-    private readonly config: ConfigService<WorkerEnvironment, true>,
   ) {}
 
   async checkProxyConnectivity(
@@ -41,12 +38,6 @@ export class ProxyCheckActivities {
     try {
       browser = await chromium.launch({
         headless: true,
-        // Use the same browser as campaign/login sessions. Without a channel,
-        // Playwright launches its optional chromium_headless_shell bundle,
-        // which is intentionally not installed in the production image.
-        channel: proxyCheckBrowserChannel(
-          this.config.get('browserChannel', { infer: true }),
-        ),
         chromiumSandbox: true,
         proxy: {
           server: `${proxy.protocol.toLowerCase()}://${proxy.host}:${proxy.port.toString()}`,
@@ -83,10 +74,6 @@ export class ProxyCheckActivities {
       await browser?.close();
     }
   }
-}
-
-export function proxyCheckBrowserChannel(channel: string | undefined): string {
-  return channel?.trim() || 'chrome';
 }
 
 export function normalizeProxyError(error: unknown): string {

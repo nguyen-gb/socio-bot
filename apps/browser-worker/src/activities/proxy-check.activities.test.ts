@@ -1,16 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {
-  normalizeProxyError,
-  proxyCheckBrowserChannel,
-} from './proxy-check.activities';
-
-test('uses the configured production browser for proxy checks', () => {
-  assert.equal(proxyCheckBrowserChannel('chrome'), 'chrome');
-  assert.equal(proxyCheckBrowserChannel(' msedge '), 'msedge');
-  assert.equal(proxyCheckBrowserChannel(undefined), 'chrome');
-  assert.equal(proxyCheckBrowserChannel(''), 'chrome');
-});
+import { normalizeProxyError } from './proxy-check.activities';
 
 test('normalizes Playwright proxy connection errors', () => {
   assert.equal(
