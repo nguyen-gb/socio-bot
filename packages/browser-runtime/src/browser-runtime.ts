@@ -106,6 +106,7 @@ export class BrowserRuntime {
     capacity: number,
     encryptionKey: Buffer,
     private readonly closeTimeoutMs = 8_000,
+    private readonly chromiumSandbox = true,
   ) {
     this.slots = new SlotPool(capacity);
     this.cookies = new ProfileSessionCookies(encryptionKey);
@@ -179,10 +180,10 @@ export class BrowserRuntime {
         timeout: 45_000,
         headless,
         channel: options.channel ?? 'chrome',
-        // Patchright otherwise adds --no-sandbox by default. Keep the real
-        // Chromium sandbox enabled so headed Chrome does not show the
-        // unsupported command-line flag warning and retains normal isolation.
-        chromiumSandbox: true,
+        // Native hosts keep Chrome's process sandbox. Hardened containers can
+        // disable it explicitly when no-new-privileges blocks Chrome's own
+        // sandbox bootstrap; container isolation still remains in effect.
+        chromiumSandbox: this.chromiumSandbox,
         // Match the demo's browser-context environment. When emulation is
         // enabled, the saved per-profile bundle below overrides this baseline.
         viewport,

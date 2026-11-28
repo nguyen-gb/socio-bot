@@ -47,7 +47,7 @@ export class ProxyCheckActivities {
         channel: proxyCheckBrowserChannel(
           this.config.get('browserChannel', { infer: true }),
         ),
-        chromiumSandbox: true,
+        chromiumSandbox: this.config.get('browserChromiumSandbox', { infer: true }),
         proxy: {
           server: `${proxy.protocol.toLowerCase()}://${proxy.host}:${proxy.port.toString()}`,
           username: credentials?.username,

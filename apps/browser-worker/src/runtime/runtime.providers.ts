@@ -14,5 +14,7 @@ export const browserRuntimeProvider = {
       config.get('profileRoot', { infer: true }),
       config.get('browserSlots', { infer: true }),
       parseProfileEncryptionKey(config.get('profileEncryptionKey', { infer: true })),
+      8_000,
+      config.get('browserChromiumSandbox', { infer: true }),
     ),
 };
