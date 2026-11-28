@@ -12,8 +12,6 @@ export interface WorkerEnvironment {
   secretRoot: string;
   browserSlots: number;
   browserHeadless: boolean;
-  /** Enable Chromium's process sandbox when the host runtime supports it. */
-  browserChromiumSandbox: boolean;
   /** Time to leave Chromium open after an action result before closing it. */
   browserCloseDelayMs: number;
   /** Maximum time a single browser action may run before a safe teardown. */
@@ -108,10 +106,6 @@ export function loadEnvironment(): WorkerEnvironment {
     browserHeadless: booleanValue(
       process.env.BROWSER_HEADLESS,
       nodeEnv === 'production',
-    ),
-    browserChromiumSandbox: booleanValue(
-      process.env.BROWSER_CHROMIUM_SANDBOX,
-      true,
     ),
     // Give Facebook's UI a short settling window after submit/confirmation
     // and before profile teardown. Override per deployment when a slower

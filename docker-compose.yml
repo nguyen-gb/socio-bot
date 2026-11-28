@@ -134,9 +134,6 @@ services:
       SECRET_ROOT: /run/secrets/socio
       BROWSER_CHANNEL: chrome
       BROWSER_HEADLESS: "true"
-      # no-new-privileges prevents Chrome's internal setuid sandbox from
-      # starting. The container remains non-root and Docker-isolated.
-      BROWSER_CHROMIUM_SANDBOX: "false"
       BROWSER_FINGERPRINT_EMULATION: ${BROWSER_FINGERPRINT_EMULATION:-true}
       BROWSER_TASK_TIMEOUT_MS: ${BROWSER_TASK_TIMEOUT_MS:-900000}
       ANTICAPTCHA_API_KEY: ${ANTICAPTCHA_API_KEY:-}
@@ -170,9 +167,6 @@ services:
     networks: [default, monitoring]
     restart: unless-stopped
     init: true
-    # Chromium uses shared memory heavily. Docker's 64 MiB default can make
-    # the browser close unexpectedly, especially with multiple slots.
-    shm_size: "1gb"
     security_opt: ["no-new-privileges:true"]
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://localhost:3010/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]

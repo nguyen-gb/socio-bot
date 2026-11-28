@@ -49,15 +49,12 @@ spec:
           volumeMounts:
             - { name: profiles, mountPath: /var/lib/socio/profiles }
             - { name: artifacts, mountPath: /var/lib/socio/artifacts }
-            - { name: browser-shm, mountPath: /dev/shm }
             - { name: proxy-secrets, mountPath: /run/secrets/socio, readOnly: true }
       volumes:
         - name: profiles
           emptyDir: { sizeLimit: 4Gi }
         - name: artifacts
           emptyDir: { sizeLimit: 2Gi }
-        - name: browser-shm
-          emptyDir: { medium: Memory, sizeLimit: 1Gi }
         - name: proxy-secrets
           secret: { secretName: socio-proxy-secrets }
 ---

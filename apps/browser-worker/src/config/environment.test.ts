@@ -7,7 +7,6 @@ const requiredKeys = [
   'REMOTE_SESSION_SECRET',
   'PROFILE_ENCRYPTION_KEY',
   'BROWSER_HEADLESS',
-  'BROWSER_CHROMIUM_SANDBOX',
   'BROWSER_CHANNEL',
   'BROWSER_COLOR_SCHEME',
   'BROWSER_FINGERPRINT_EMULATION',
@@ -37,11 +36,6 @@ test('browser mode follows the environment default and accepts an explicit overr
     assert.equal(loadEnvironment().browserHeadless, false);
     process.env.BROWSER_HEADLESS = 'true';
     assert.equal(loadEnvironment().browserHeadless, true);
-
-    delete process.env.BROWSER_CHROMIUM_SANDBOX;
-    assert.equal(loadEnvironment().browserChromiumSandbox, true);
-    process.env.BROWSER_CHROMIUM_SANDBOX = 'false';
-    assert.equal(loadEnvironment().browserChromiumSandbox, false);
 
     delete process.env.BROWSER_CHANNEL;
     assert.equal(loadEnvironment().browserChannel, 'chrome');

@@ -23,7 +23,6 @@ data:
   SECRET_ROOT: /run/secrets/socio
   BROWSER_CHANNEL: chrome
   BROWSER_HEADLESS: "true"
-  BROWSER_CHROMIUM_SANDBOX: "false"
   BROWSER_FINGERPRINT_EMULATION: "true"
   BROWSER_TASK_TIMEOUT_MS: "900000"
   ANTICAPTCHA_API_URL: https://anticaptcha.top/api/captcha
