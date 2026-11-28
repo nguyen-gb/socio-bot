@@ -14,20 +14,27 @@ interface IpLocation {
 }
 
 export function parseIpLocationResponse(value: unknown): IpLocation {
+  type LocationData = {
+    countryCode?: unknown;
+    country_code?: unknown;
+    timezone?: { time_zone?: unknown; id?: unknown };
+  };
   const response = value as {
     success?: unknown;
-    data?: { countryCode?: unknown; timezone?: { time_zone?: unknown } };
-    countryCode?: unknown;
-    timezone?: { time_zone?: unknown };
-  };
+    data?: LocationData;
+  } & LocationData;
   const data = response?.data ?? response;
+  const countryCode = data?.country_code ?? data?.countryCode;
+  const timezoneId = data?.timezone?.id ?? data?.timezone?.time_zone;
   if (response?.success === false
-    || typeof data?.countryCode !== 'string'
-    || typeof data?.timezone?.time_zone !== 'string') {
+    || typeof countryCode !== 'string'
+    || !/^[A-Z]{2}$/.test(countryCode)
+    || typeof timezoneId !== 'string'
+    || !timezoneId.trim()) {
     throw new Error('IP geolocation response is incomplete');
   }
-  new Intl.DateTimeFormat('en-US', { timeZone: data.timezone.time_zone });
-  return { countryCode: data.countryCode, timezoneId: data.timezone.time_zone };
+  new Intl.DateTimeFormat('en-US', { timeZone: timezoneId });
+  return { countryCode, timezoneId };
 }
 
 const COUNTRY_LOCALES: Readonly<Record<string, string>> = {
@@ -79,8 +86,14 @@ async function lookupThroughProxy(proxy: RuntimeProxy): Promise<IpLocation> {
     extraHTTPHeaders: { accept: 'application/json' },
   });
   try {
-    const endpoint = process.env.BROWSER_IP_GEOLOCATION_URL ?? 'https://api.ipwho.org/me';
-    const response = await context.get(endpoint, { timeout: 8_000, failOnStatusCode: true });
+    // This endpoint accepts keyless server-side lookups of the proxy exit IP.
+    // Keep custom endpoints and the legacy response schema supported.
+    const endpoint = process.env.BROWSER_IP_GEOLOCATION_URL ?? 'https://ipwho.is/';
+    const response = await context.get(endpoint, { timeout: 8_000, failOnStatusCode: false });
+    if (!response.ok()) {
+      // Do not include the endpoint URL/body: custom services may contain keys.
+      throw new Error(`Dịch vụ tra cứu vị trí IP trả HTTP ${response.status()}; chưa xác định được quốc gia/múi giờ của proxy`);
+    }
     return parseIpLocationResponse(await response.json());
   } finally {
     await context.dispose();
