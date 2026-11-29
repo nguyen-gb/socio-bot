@@ -62,7 +62,7 @@ export function RemoteImageUpload({ chooser, send, onCancel, container }: {
     maskClosable={false} footer={<Space>
       <Button onClick={onCancel}>Hủy</Button>
       <Button type="primary" loading={busy} disabled={!files.length} onClick={() => void upload()}>
-        {busy ? 'Đang đưa ảnh vào trang…' : 'Đưa ảnh vào trang'}
+        {busy ? 'Đang upload…' : 'Upload'}
       </Button>
     </Space>}>
     <Space orientation="vertical" size={16} style={{ width: '100%' }}>
