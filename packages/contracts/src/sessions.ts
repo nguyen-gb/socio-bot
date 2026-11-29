@@ -41,6 +41,8 @@ const remoteNamedKeySchema = z.enum([
 
 export const remoteBrowserCommandSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('browserState') }),
+  z.object({ type: z.literal('uploadImages'), chooserId: z.uuid(), tabId: z.uuid(), mediaIds: z.array(z.uuid()).min(1).max(10).refine(ids => new Set(ids).size === ids.length) }),
+  z.object({ type: z.literal('cancelFileChooser'), chooserId: z.uuid() }),
   z.object({ type: z.literal('navigate'), url: z.string().max(4096).url().refine(value => { try { const url = new URL(value); return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password; } catch { return false; } }, 'Chỉ hỗ trợ URL HTTP/HTTPS không chứa thông tin đăng nhập') }),
   z.object({ type: z.literal('navigation'), action: z.enum(['back', 'forward', 'reload']) }),
   z.object({ type: z.literal('newTab') }),

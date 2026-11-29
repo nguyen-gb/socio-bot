@@ -8,6 +8,7 @@ import { loadEnvironment } from './config/environment';
 import { PrismaService } from './database/prisma.service';
 import { ProfileLeaseService } from './leases/profile-lease.service';
 import { RemoteSessionGateway } from './remote-session/remote-session.gateway';
+import { RemoteUploadService } from './remote-session/remote-upload.service';
 import { browserRuntimeProvider } from './runtime/runtime.providers';
 import { profileSnapshotStoreProvider } from './storage/profile-snapshot.providers';
 import { ProfileSnapshotsService } from './storage/profile-snapshots.service';
@@ -43,6 +44,7 @@ import { AntiCaptchaService } from './captcha/anticaptcha.service';
     LoginSessionActivities,
     ProxyCheckActivities,
     RemoteSessionGateway,
+    RemoteUploadService,
     browserRuntimeProvider,
     objectStorageProvider,
     profileSnapshotStoreProvider,

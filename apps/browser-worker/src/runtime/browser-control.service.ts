@@ -87,6 +87,14 @@ export class BrowserControlService implements OnModuleDestroy {
       this.busy.add(key);
       const job = (async () => {
         try {
+          if (session.mode === 'LOGIN' && session.status !== 'CLOSING') {
+            // Claim expiry atomically with renewal before closing a browser.
+            const expired = await this.prisma.browserSession.updateMany({
+              where: { id: session.id, status: { in: ['RUNNING', 'STARTING', 'IDLE'] }, expiresAt: { lte: new Date() } },
+              data: { status: 'CLOSING' },
+            });
+            if (expired.count !== 1) return;
+          }
           const runtimeOwnerId = session.mode === 'AUTOMATION' && session.workflowId
             ? session.workflowId
             : session.id;

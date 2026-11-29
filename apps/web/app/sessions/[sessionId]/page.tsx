@@ -9,6 +9,8 @@ import { Icon } from '../../ui';
 import { StatusTag } from '../../admin-ui';
 import { RemoteViewport, sendRemoteText } from '../remote-viewport';
 import { RemoteFrame, type RemoteFrameHandle } from '../remote-frame';
+import { SessionRenewalPrompt } from '../session-renewal-prompt';
+import { RemoteImageUpload, type RemoteChooser } from '../remote-image-upload';
 import { useToast, useToastError, useToastNotice } from '../../toast';
 
 interface LoginSession {
@@ -19,6 +21,7 @@ interface LoginSession {
   accessProtocol: string | null;
   accessExpiresAt: string | null;
   lastError?: string | null;
+  renewalAvailable?: boolean;
 }
 
 interface FrameMessage {
@@ -76,6 +79,7 @@ export default function LoginSessionPage() {
   const activeTab = useRef<string | undefined>(undefined);
   const shell = useRef<HTMLDivElement>(null);
   const [fullscreen, setFullscreen] = useState(false);
+  const [fileChooser, setFileChooser] = useState<RemoteChooser>();
   useEffect(() => {
     const changed = () => setFullscreen(document.fullscreenElement === shell.current);
     document.addEventListener('fullscreenchange', changed);
@@ -128,7 +132,22 @@ export default function LoginSessionPage() {
       if (disposed || closeRequestedRef.current) return;
       try {
         const payload = JSON.parse(String(event.data)) as FrameMessage | BrowserState | ClipboardMessage | { type: string; activeTabId?: string; message?: string };
+        if (payload.type === 'fileChooser') {
+          const chooser = payload as unknown as RemoteChooser;
+          setFileChooser(previous => previous?.chooserId === chooser.chooserId ? previous : chooser);
+        }
+        if (payload.type === 'fileChooserClosed') {
+          const closed = payload as unknown as { chooserId: string };
+          setFileChooser(previous => previous?.chooserId === closed.chooserId ? undefined : previous);
+        }
+        if (payload.type === 'fileUploadResult') {
+          const result = payload as unknown as { chooserId: string; ok: boolean; message?: string };
+          setFileChooser(previous => previous?.chooserId === result.chooserId ? undefined : previous);
+          if (result.ok) toast.success('Đã đưa ảnh vào trang. Hãy kiểm tra ảnh trước khi bấm Đăng/Gửi.');
+          else toast.error(result.message ?? 'Không thể đưa ảnh vào trang. Hãy chọn ảnh lại.');
+        }
         if (payload.type === 'tabChanging') {
+          setFileChooser(undefined);
           activeTab.current = payload.activeTabId; frameView.current?.clear(); setFrame(false); setFrameInputSize(undefined);
         }
         if (payload.type === 'browserState') {
@@ -166,6 +185,7 @@ export default function LoginSessionPage() {
     };
     socket.onerror = () => { if (!disposed && !closeRequestedRef.current) setConnection('reconnecting'); };
     socket.onclose = (event) => {
+      setFileChooser(undefined);
       if (socketRef.current === socket) socketRef.current = null;
       if (disposed) return;
       if (closeRequestedRef.current || (event.code === 1000 && event.reason === 'Session closed')) {
@@ -192,6 +212,7 @@ export default function LoginSessionPage() {
 
     return () => {
       disposed = true;
+      setFileChooser(undefined);
       if (reconnectTimer.current) clearTimeout(reconnectTimer.current);
       socket.close();
       if (socketRef.current === socket) socketRef.current = null;
@@ -303,6 +324,21 @@ export default function LoginSessionPage() {
 
 
       <div ref={shell} className={`remote-shell${fullscreen ? ' is-fullscreen' : ''}`}>
+      {connected && fileChooser ? <RemoteImageUpload key={fileChooser.chooserId} chooser={fileChooser}
+        container={() => shell.current ?? document.body}
+        onCancel={() => { control({ type: 'cancelFileChooser', chooserId: fileChooser.chooserId }); setFileChooser(undefined); }}
+        send={command => {
+          if (socketRef.current?.readyState !== WebSocket.OPEN || activeTab.current !== fileChooser.tabId) return false;
+          socketRef.current.send(JSON.stringify(command)); return true;
+        }} /> : null}
+      {session.data ? <SessionRenewalPrompt
+        key={`${params.sessionId}:${session.data.expiresAt}`}
+        sessionId={params.sessionId}
+        expiresAt={session.data.expiresAt}
+        enabled={session.data.renewalAvailable === true && ['RUNNING', 'IDLE'].includes(session.data.status) && !stopping}
+        container={() => shell.current ?? document.body}
+        onRenewed={() => { void session.refetch(); }}
+      /> : null}
       <Card className="browser-card" styles={{ body: { padding: 0 } }}>
         <div className="browser-tabs-bar">
           <div className="browser-tabs" role="tablist" aria-label="Các tab trình duyệt">

@@ -7,6 +7,9 @@ import { OrganizationId } from '../common/organization-id.decorator';
 import { ZodValidationPipe } from '../common/zod-validation.pipe';
 import { MinimumRole } from '../auth/roles.decorator';
 import { LoginSessionsService } from './login-sessions.service';
+import { z } from 'zod';
+
+const renewSessionSchema = z.object({ expectedExpiresAt: z.iso.datetime() });
 
 @Controller()
 export class LoginSessionsController {
@@ -52,5 +55,15 @@ export class LoginSessionsController {
     @Query('force') force?: string,
   ) {
     return this.sessions.close(organizationId, sessionId, force === 'true');
+  }
+
+  @Post('login-sessions/:sessionId/renew')
+  @MinimumRole('OPERATOR')
+  renew(
+    @OrganizationId() organizationId: string,
+    @Param('sessionId') sessionId: string,
+    @Body(new ZodValidationPipe(renewSessionSchema)) input: z.infer<typeof renewSessionSchema>,
+  ) {
+    return this.sessions.renew(organizationId, sessionId, input.expectedExpiresAt);
   }
 }

@@ -84,7 +84,7 @@ export class LoginSessionsService {
     }
 
     const sessionId = randomUUID();
-    const workflowId = `login-session/${sessionId}`;
+    const workflowId = `login-session/renewable/${sessionId}`;
     const expiresAt = new Date(Date.now() + input.ttlSeconds * 1_000);
 
     try {
@@ -196,11 +196,51 @@ export class LoginSessionsService {
     return this.get(organizationId, sessionId);
   }
 
+  async renew(organizationId: string, sessionId: string, expectedExpiresAt: string) {
+    const session = await this.prisma.browserSession.findFirst({
+      where: { id: sessionId, profile: { organizationId } },
+    });
+    if (!session) throw new NotFoundException('Browser session not found');
+    const now = Date.now();
+    if (session.mode !== 'LOGIN' || !session.workflowId?.startsWith('login-session/renewable/')
+      || !['RUNNING', 'IDLE'].includes(session.status)
+      || session.expiresAt.getTime() <= now) {
+      throw new ConflictException('Phiên đã hết hạn hoặc đang đóng, không thể gia hạn.');
+    }
+    const expected = new Date(expectedExpiresAt).getTime();
+    // A repeated request (or another tab) must not add another 30 minutes.
+    if (session.expiresAt.getTime() > expected) return this.present(session);
+    if (session.expiresAt.getTime() !== expected || expected - now > 5 * 60_000) {
+      throw new ConflictException('Chỉ có thể gia hạn khi phiên còn tối đa 5 phút.');
+    }
+    const expiresAt = new Date(expected + 30 * 60_000);
+    if (expiresAt.getTime() > session.startedAt.getTime() + 24 * 60 * 60_000) {
+      throw new ConflictException('Phiên đã đạt giới hạn 24 giờ. Hãy mở phiên mới sau khi kết thúc.');
+    }
+    const updated = await this.prisma.browserSession.updateMany({
+      where: {
+        id: sessionId, profile: { organizationId }, mode: 'LOGIN',
+        status: { in: ['RUNNING', 'IDLE'] },
+        expiresAt: { equals: session.expiresAt, gt: new Date() },
+      },
+      data: { expiresAt },
+    });
+    if (updated.count !== 1) {
+      const current = await this.get(organizationId, sessionId);
+      if (['RUNNING', 'IDLE'].includes(current.status) && current.expiresAt.getTime() >= expiresAt.getTime()) return current;
+      throw new ConflictException('Phiên đã thay đổi hoặc đang đóng, không thể gia hạn.');
+    }
+    return this.get(organizationId, sessionId);
+  }
+
   private present<T extends {
     id: string;
     status: string;
     debugEndpoint: string | null;
     expiresAt: Date;
+    mode: string;
+    startedAt: Date;
+    workflowId: string | null;
   }>(session: T) {
     let accessUrl: string | null = null;
     let accessProtocol: string | null = null;
@@ -222,6 +262,9 @@ export class LoginSessionsService {
       accessExpiresAt = signed.expiresAt.toISOString();
     }
 
-    return { ...session, accessUrl, accessProtocol, accessExpiresAt };
+    const renewalAvailable = session.mode === 'LOGIN'
+      && Boolean(session.workflowId?.startsWith('login-session/renewable/'))
+      && session.expiresAt.getTime() + 30 * 60_000 <= session.startedAt.getTime() + 24 * 60 * 60_000;
+    return { ...session, accessUrl, accessProtocol, accessExpiresAt, renewalAvailable };
   }
 }

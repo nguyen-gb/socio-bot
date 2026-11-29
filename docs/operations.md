@@ -60,6 +60,10 @@ Back up PostgreSQL and the object-storage volume together. Profile snapshot rows
 
 ### Browser compatibility
 
+Interactive remote sessions opened after the renewal update show an extension prompt when five minutes remain. The prompt closes after 30 seconds with no extension unless the user explicitly accepts. Acceptance adds 30 minutes to the existing expiry, with a maximum session lifetime of 24 hours. Each expiry gets one prompt; reloads preserve its countdown/decision. Automation sessions cannot be extended through this endpoint. Renewal requires OPERATOR access and is scoped to the user's organization.
+
+Deploy the updated browser worker/workflows before the API and web frontend, then open a new interactive session to test renewal. Existing workflows retain their original 35-minute activity timeout and do not offer renewal. No database migration is required.
+
 The worker launches persistent Google Chrome profiles through Patchright (`BROWSER_CHANNEL=chrome`). Campaign/automation mode follows `NODE_ENV` by default, with `BROWSER_HEADLESS` available as an explicit override for a local headed run. Interactive sessions opened from **Profiles** use the same browser mode.
 
 With `BROWSER_FINGERPRINT_EMULATION=true` (the default), the first launch creates a desktop-only `fingerprint-emulation.json` inside that profile. New **Profiles** store desktop-bundle mode (`auto` or `native`) and use automatic proxy locale. A proxy cannot be assigned until its connectivity test also resolves and validates locale, language fallback and an exact IANA timezone through that proxy. The successful result is stored on the proxy and applied directly whenever its profile opens; browser startup performs no geolocation request. Changing the proxy connection clears the saved environment, removes its profile bindings and requires another successful test. The exit IP itself is never stored or logged. A profile without a proxy does not override locale, languages or timezone, leaving Chrome to use the browser server's native environment. `BROWSER_IP_GEOLOCATION_URL` can replace the default `https://ipwho.is/` endpoint with a compatible internal service used during proxy testing. Responses support `country_code` + `timezone.id`, or the legacy `countryCode` + `timezone.time_zone` schema (optionally under `data`). The default endpoint requires no API key but is rate-limited; HTTP failures remain failed checks, with an explicit geolocation error. Existing proxy checks are reset by the migration because older checks did not include locale validation.
@@ -94,3 +98,29 @@ may be recognized from body text, but normal longer feeds are ignored.
 `TIKTOK_SEARCH_MODE=fixture` can be used to exercise success, empty and
 challenge handling without contacting the live platform. This is intentionally
 restricted to non-production environments.
+
+### Local images in the remote browser
+
+In a manual remote session, click the site's photo/file button, then choose images
+in Socio's local file dialog. JPG/PNG/WebP up to 10 MB each are supported, at most
+10 per selection (one for single-file inputs). Images are stored in the workspace
+media library via the existing authenticated HTTP upload; only media IDs travel
+over the remote WebSocket/Redis relay. The owning worker checks session lifetime,
+workspace ownership, image bytes/checksum and the exact pending file chooser.
+It attaches files with in-memory buffers, so no client filesystem path or Ubuntu
+desktop file picker is needed. It never presses the site's Post/Send button;
+sites that auto-upload on file selection will still do so.
+
+Changing tabs, navigation, closing the page/session or waiting five minutes
+invalidates the chooser. Click the site's photo button again to retry. Folder
+selection is not supported. API and workers must share object storage (the
+default Docker Compose file already mounts `browser-objects` in both); distributed
+workers should use the shared S3 configuration. An external reverse proxy must
+allow the existing `/api/media` multipart uploads (e.g. Nginx
+`client_max_body_size 30m;` to accommodate existing media limits).
+
+Deploy matching web and browser-worker builds, then open a new manual session.
+No database migration, Chromium installation or launch/sandbox changes are
+required for this feature. For the local Chrome fixture smoke test, set
+`REMOTE_UPLOAD_BROWSER_TEST=1` and run the worker's
+`src/remote-session/remote-file-chooser.test.ts` with `tsx --test`.

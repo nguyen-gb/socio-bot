@@ -2,6 +2,16 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createLoginSessionSchema, remoteBrowserCommandSchema } from './sessions';
 
+test('remote uploads accept bounded media references, never raw file paths', () => {
+  const id = '00000000-0000-4000-8000-000000000001';
+  const command = { type: 'uploadImages', chooserId: id, tabId: id, mediaIds: [id] };
+  assert.equal(remoteBrowserCommandSchema.safeParse(command).success, true);
+  for (const mediaIds of [[], [id, id], ['file:///etc/passwd'], ['https://example.com/image.png']]) {
+    assert.equal(remoteBrowserCommandSchema.safeParse({ ...command, mediaIds }).success, false);
+  }
+  assert.equal(remoteBrowserCommandSchema.safeParse({ type: 'cancelFileChooser', chooserId: id }).success, true);
+});
+
 test('login sessions apply a bounded default TTL', () => {
   assert.deepEqual(createLoginSessionSchema.parse({}), { ttlSeconds: 600 });
   assert.equal(createLoginSessionSchema.safeParse({ ttlSeconds: 30 }).success, false);

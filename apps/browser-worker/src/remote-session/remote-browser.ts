@@ -2,12 +2,15 @@ import { randomUUID } from 'node:crypto';
 import type { BrowserContext, CDPSession, Page } from 'playwright';
 import { withDeadline } from '@socio/browser-runtime';
 import type { RemoteBrowserCommand } from '@socio/contracts';
+import { RemoteFileChooser } from './remote-file-chooser';
 
 /** One interactive browser context, never tabs from another profile/session. */
 export class RemoteBrowser {
   readonly pages = new Map<string, Page>();
   activeId = '';
   cdp!: CDPSession;
+  readonly files: RemoteFileChooser;
+  private fileListeners = new Map<Page, () => void>();
   private context: BrowserContext;
   private tail = Promise.resolve();
   private disposed = false;
@@ -19,7 +22,10 @@ export class RemoteBrowser {
   private viewportRefresh?: Promise<void>;
   private viewportCheckedAt = 0;
   private onPage = (page: Page) => { this.track(page); void this.run(() => this.activate(page)).catch(() => undefined); };
-  constructor(page: Page, private emit: (message: { type: string; [key: string]: unknown }) => void, private release: (cdp: CDPSession) => Promise<void>) { this.context = page.context(); }
+  constructor(page: Page, private emit: (message: { type: string; [key: string]: unknown }) => void, private release: (cdp: CDPSession) => Promise<void>) {
+    this.context = page.context();
+    this.files = new RemoteFileChooser(emit, () => this.activeId);
+  }
   run<T>(work: () => Promise<T>): Promise<T> {
     const next = this.tail.then(() => { if (this.disposed) throw new Error('Phiên đã đóng'); return work(); });
     this.tail = next.then(() => undefined, () => undefined);
@@ -37,7 +43,8 @@ export class RemoteBrowser {
   private track(page: Page): string {
     for (const [id, existing] of this.pages) if (existing === page) return id;
     const id = randomUUID(); this.pages.set(id, page);
-    const closed = () => { this.pages.delete(id); this.listeners.delete(page); void this.run(async () => {
+    this.fileListeners.set(page, this.files.attach(page, id));
+    const closed = () => { this.fileListeners.get(page)?.(); this.fileListeners.delete(page); this.pages.delete(id); this.listeners.delete(page); void this.run(async () => {
       if (this.activeId === id) await this.activate([...this.pages.values()].find(p => !p.isClosed()) ?? await this.context.newPage());
       else await this.state(true);
     }).catch(() => undefined); };
@@ -48,6 +55,7 @@ export class RemoteBrowser {
     if (page.isClosed()) return;
     const id = this.track(page);
     if (this.activeId === id) { await this.state(true); return; }
+    this.files.clear();
     if (this.cdp) {
       await this.release(this.cdp).catch(() => undefined);
       await withDeadline(this.cdp.detach(), 2000, 'Detach timed out').catch(() => undefined);
@@ -119,7 +127,8 @@ export class RemoteBrowser {
   get activePage() { return this.pages.get(this.activeId); }
   async command(command: RemoteBrowserCommand): Promise<boolean> {
     const page = this.activePage;
-    if (command.type === 'browserState') { void this.state(true).catch(() => undefined); return true; }
+    if (command.type === 'browserState') { this.files.state(); void this.state(true).catch(() => undefined); return true; }
+    if (command.type === 'cancelFileChooser') { this.files.clear(command.chooserId); return true; }
     if (command.type === 'newTab') {
       if (this.pages.size >= 20) throw new Error('Tối đa 20 tab trong một phiên');
       await this.activate(await this.context.newPage());
@@ -162,6 +171,9 @@ export class RemoteBrowser {
   }
   async dispose() {
     this.disposed = true; clearInterval(this.timer);
+    this.files.clear();
+    for (const cleanup of this.fileListeners.values()) cleanup();
+    this.fileListeners.clear();
     this.context.off('page', this.onPage);
     for (const [page, listener] of this.listeners) page.off('close', listener);
     this.listeners.clear();

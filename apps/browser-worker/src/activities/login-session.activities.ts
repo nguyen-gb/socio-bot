@@ -201,7 +201,13 @@ export class LoginSessionActivities {
           }
 
           if (state.expiresAt.getTime() <= Date.now()) {
-            return complete('EXPIRED');
+            // Authentication checks above can take seconds; a user may have
+            // renewed the session since the earlier read.
+            const current = await this.prisma.browserSession.findUnique({
+              where: { id: requestedSession.id }, select: { expiresAt: true, status: true },
+            });
+            if (!current || current.status === 'CLOSING') return complete('CLOSED');
+            if (current.expiresAt.getTime() <= Date.now()) return complete('EXPIRED');
           }
 
           iteration += 1;

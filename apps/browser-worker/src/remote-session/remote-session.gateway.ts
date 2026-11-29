@@ -1,5 +1,5 @@
 import { createServer, type Server } from 'node:http';
-import { Injectable, OnModuleDestroy } from '@nestjs/common';
+import { Injectable, OnModuleDestroy, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { remoteBrowserCommandSchema } from '@socio/contracts';
 import { verifyRemoteSessionToken } from '@socio/remote-session-auth';
@@ -10,6 +10,7 @@ import { withDeadline } from '@socio/browser-runtime';
 import type { WorkerEnvironment } from '../config/environment';
 import { RemoteBrowser } from './remote-browser';
 import { LatestFrame } from './latest-frame';
+import { RemoteUploadService } from './remote-upload.service';
 
 interface RegisteredSession {
   browser: RemoteBrowser;
@@ -60,7 +61,7 @@ export class RemoteSessionGateway implements OnModuleDestroy {
     writer.offer(frame);
   }
 
-  constructor(config: ConfigService<WorkerEnvironment, true>) {
+  constructor(config: ConfigService<WorkerEnvironment, true>, @Optional() private readonly uploads?: RemoteUploadService) {
     this.port = config.get('remoteSessionPort', { infer: true });
     this.secret = config.get('remoteSessionSecret', { infer: true });
     this.redisUrl = config.get('redisUrl', { infer: true });
@@ -324,6 +325,25 @@ export class RemoteSessionGateway implements OnModuleDestroy {
         }
         // A click queued for the previous tab must never reach the new tab.
         if (payload.targetTabId && payload.targetTabId !== registered.browser.activeId && parsed.data.type !== 'release') return;
+        if (parsed.data.type === 'uploadImages') {
+          const command = parsed.data;
+          const sessionId = [...this.sessions].find(([, value]) => value === registered)?.[0];
+          let error: string | undefined;
+          try {
+            if (!sessionId || !this.uploads) throw new Error('Dịch vụ tải ảnh chưa sẵn sàng.');
+            registered.browser.files.assertCurrent(command.chooserId, command.tabId, command.mediaIds.length);
+            const files = await withDeadline(this.uploads.load(sessionId, command.mediaIds), 30_000,
+              'Đọc ảnh quá thời gian chờ. Hãy chọn ảnh lại sau khi kiểm tra kết nối storage.');
+            await registered.browser.files.apply(command.chooserId, command.tabId, files);
+          } catch (caught) {
+            error = (caught instanceof Error ? caught.message.split('\n')[0] : undefined) || 'Không thể đưa ảnh vào trang.';
+            registered.browser.files.clear(command.chooserId);
+          }
+          const message = JSON.stringify({ type: 'fileUploadResult', chooserId: command.chooserId, ok: !error, message: error });
+          for (const client of registered.clients) if (client.readyState === WebSocket.OPEN) client.send(message);
+          if (sessionId) await this.publisher?.publish(relayChannel(sessionId, 'output'), message);
+          return;
+        }
         if (!(await registered.browser.command(parsed.data))) await this.queueCommand(registered.browser.cdp, raw);
         if (parsed.data.type === 'browserState' && registered.latestFrame) {
           for (const client of registered.clients) this.sendFrame(client, registered.latestFrame);
