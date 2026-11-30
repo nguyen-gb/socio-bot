@@ -11,6 +11,8 @@ import { ContextNote as Alert } from './context-note';
 import { readApiJson } from '../lib/api-response';
 import { facebookGroupId, facebookGroupLabel } from '../lib/facebook-group-label';
 import { FacebookImagePicker, FacebookPostImages } from './facebook-post-images';
+import { FacebookJoinGroupPicker } from './facebook-join-group-picker';
+import { resolveJoinGroupUrls, type JoinGroupValues } from '../lib/facebook-join-groups';
 
 interface Account { id: string; username?: string; platform: string; status: string }
 interface Group { id: string; accountId: string; groupUrl: string; groupName?: string | null; status: string; lastSyncedAt: string; account: Account }
@@ -19,7 +21,7 @@ interface OptInRecipient { id: string; groupUrl: string; profileUrl: string; dis
 interface JobResult { sideEffectStarted?: boolean; publicationStatus?: string; membershipStatus?: string; messageStatus?: string; commentStatus?: string; postsFound?: number; postsCommented?: number; posts?: Array<{ postUrl?: string; commentStatus?: string; postStatus?: string; reason?: string }>; commentsScanned?: number; phoneCount?: number; phoneNumbers?: string[]; repliesRequested?: number; repliesSent?: number; commentsAvailable?: number; replyStatus?: string; postUrl?: string; groupUrl?: string; profileUrl?: string; displayName?: string; complete?: boolean }
 interface Job { id: string; retrySafety?: 'SAFE' | 'VERIFY' | 'BLOCKED'; attemptCount?: number; status: string; approvalStatus: string; lastError?: string; payload: { groupUrl?: string; postUrl?: string; profileUrl?: string; displayName?: string; maxReplies?: number; maxPosts?: number }; account: Account; runs: Array<{ errorCode?: string; result?: JobResult }> }
 interface Campaign { id: string; name: string; kind: string; approvedAt?: string; pausedAt?: string; cancelledAt?: string; createdAt: string; createdBy?: { id: string; email: string; displayName?: string | null } | null; payload: { text?: string; postUrl?: string; postUrls?: string[]; recipientMode?: 'RANDOM' | 'OPT_IN'; recipientSource?: 'REACTORS' | 'COMMENTERS' | 'REACTORS_AND_COMMENTERS'; maxReplies?: number; maxRecipientsPerPost?: number; mediaAssetIds?: string[]; intervalSeconds?: number; intervalMinSeconds?: number; intervalMaxSeconds?: number; selection?: 'ALL' | 'CUSTOM' | 'COLLECTIONS'; collectionIds?: string[]; collectionNames?: string[]; groupUrls?: string[]; daysRecent?: number; minReactions?: number; maxReactions?: number; minComments?: number; maxComments?: number; maxPosts?: number }; tasks: Job[] }
-interface Values { name: string; accountScope?: 'ALL' | 'SELECTED'; accountId?: string; accountIds: string[]; syncScope?: 'ALL' | 'SELECTED'; postUrl?: string; postUrls?: string; recipientMode?: 'RANDOM' | 'OPT_IN'; recipientSource?: 'REACTORS' | 'COMMENTERS' | 'REACTORS_AND_COMMENTERS'; groupUrls?: string; selectedGroupUrls?: string[]; messageGroupUrls?: string[]; collectionIds?: string[]; text?: string; mediaAssetIds?: string[]; selection?: 'ALL' | 'CUSTOM' | 'COLLECTIONS'; maxGroupsPerAccount?: number; maxRecipientsPerGroup?: number; maxRecipientsPerPost?: number; maxReplies?: number; daysRecent?: number; minReactions?: number; maxReactions?: number; minComments?: number; maxComments?: number; maxPosts?: number; intervalMinSeconds: number; intervalMaxSeconds: number }
+interface Values extends JoinGroupValues { name: string; accountScope?: 'ALL' | 'SELECTED'; accountId?: string; accountIds: string[]; syncScope?: 'ALL' | 'SELECTED'; postUrl?: string; postUrls?: string; recipientMode?: 'RANDOM' | 'OPT_IN'; recipientSource?: 'REACTORS' | 'COMMENTERS' | 'REACTORS_AND_COMMENTERS'; selectedGroupUrls?: string[]; messageGroupUrls?: string[]; collectionIds?: string[]; text?: string; mediaAssetIds?: string[]; selection?: 'ALL' | 'CUSTOM' | 'COLLECTIONS'; maxGroupsPerAccount?: number; maxRecipientsPerGroup?: number; maxRecipientsPerPost?: number; maxReplies?: number; daysRecent?: number; minReactions?: number; maxReactions?: number; minComments?: number; maxComments?: number; maxPosts?: number; intervalMinSeconds: number; intervalMaxSeconds: number }
 interface CollectionValues { name: string; description?: string; groupUrls: string[] }
 interface OptInValues { groupUrl: string; profileUrl: string; displayName: string; consentSource: string; consentNote?: string; consentRecordedAt: string }
 
@@ -170,7 +172,8 @@ export default function FacebookWorkspace({ accounts, canOperate, canAdmin, onNa
     submitIntent.current = 'DRAFT';
     setBusy(true); setError(undefined);
     try {
-      const { groupUrls, selectedGroupUrls, messageGroupUrls, postUrls, syncScope, accountScope, accountId, accountIds, ...fields } = values;
+      const { groupUrls, selectedGroupUrls, messageGroupUrls, postUrls, syncScope, accountScope, accountId, accountIds,
+        joinSource, joinSourceAccountIds, joinSelectedGroupUrls, ...fields } = values;
       const scopedAccountIds = mode === 'reply-comments'
         ? (accountId ? [accountId] : [])
         : accountScope === 'SELECTED' ? accountIds : [];
@@ -178,7 +181,7 @@ export default function FacebookWorkspace({ accounts, canOperate, canAdmin, onNa
       const result = await request<{ count?: number; id?: string }>(endpoint, {
         ...fields, accountIds: scopedAccountIds, idempotencyKey: key,
         ...(mode === 'sync' ? { scope: syncScope ?? 'ALL', accountIds: syncScope === 'SELECTED' ? values.accountIds : [] } : {}),
-        ...(mode === 'join' ? { groupUrls: [...new Set((groupUrls ?? '').split(/\r?\n/).map((url) => url.trim()).filter(Boolean))] } : {}),
+        ...(mode === 'join' ? { groupUrls: resolveJoinGroupUrls(values, groups.data ?? []) } : {}),
         ...(mode === 'post' && values.selection === 'CUSTOM' ? { groupUrls: selectedGroupUrls ?? [] } : {}),
         ...(mode === 'comment-group' ? { groupUrls: selectedGroupUrls ?? [] } : {}),
         ...(mode === 'message' ? { groupUrls: messageGroupUrls ?? [] } : {}),
@@ -295,8 +298,11 @@ export default function FacebookWorkspace({ accounts, canOperate, canAdmin, onNa
       return;
     }
     const postUrls = (values.postUrls ?? '').split(/[\r\n,]+/).map(url => url.trim()).filter(Boolean);
+    let joinUrls: string[] = [];
+    try { if (mode === 'join') joinUrls = resolveJoinGroupUrls(values, groups.data ?? []); }
+    catch (caught) { setError(caught instanceof Error ? caught.message : String(caught)); return; }
     const groupUrls = mode === 'join'
-      ? (values.groupUrls ?? '').split(/\r?\n/).map(url => url.trim()).filter(Boolean)
+      ? joinUrls
       : mode === 'message' ? values.messageGroupUrls ?? [] : values.selectedGroupUrls ?? [];
     const targetLabel = mode === 'post' && values.selection === 'ALL' ? 'Tất cả nhóm phù hợp'
       : mode === 'post' && values.selection === 'COLLECTIONS' ? `${values.collectionIds?.length ?? 0} tập hợp nhóm`
@@ -475,7 +481,18 @@ export default function FacebookWorkspace({ accounts, canOperate, canAdmin, onNa
           <Form.Item name="accountScope" label="Phạm vi profile"><Select options={[{ value: 'ALL', label: `Tất cả profile sẵn sàng (${ready.length})` }, { value: 'SELECTED', label: 'Chọn profile cụ thể' }]} /></Form.Item>
           <Form.Item noStyle shouldUpdate={(before, after) => before.accountScope !== after.accountScope}>{({ getFieldValue }) => getFieldValue('accountScope') === 'SELECTED' ? <Form.Item name="accountIds" label="Profile thực hiện" extra="Có thể lưu nháp với profile chưa sẵn sàng; profile phải READY trước khi duyệt." rules={[{ required: true, type: 'array', min: 1, message: 'Chọn ít nhất một profile' }]}><Select mode="multiple" allowClear showSearch optionFilterProp="label" placeholder="Chọn một hoặc nhiều profile" options={facebookAccounts.map(account => ({ value: account.id, label: `${account.username ?? account.id}${account.status === 'READY' ? '' : ` · ${labels[account.status] ?? account.status}`}` }))} /></Form.Item> : null}</Form.Item>
         </>}
-        {mode === 'join' ? <><Form.Item name="groupUrls" label="Link nhóm (mỗi dòng một link)" extra="Tối đa 100 link. Link trùng sẽ được gộp." rules={[{ required: true, whitespace: true }]}><Input.TextArea rows={7} placeholder={'https://www.facebook.com/groups/123456/\nhttps://www.facebook.com/groups/ten-nhom/'} /></Form.Item>{intervalField}</> : null}
+        {mode === 'join' ? <>
+          <Form.Item name="joinSource" label="Nguồn danh sách nhóm" initialValue="MANUAL"><Select options={[
+            { value: 'MANUAL', label: 'Nhập link nhóm' }, { value: 'SYNCED', label: 'Nhóm đã đồng bộ từ profile' },
+          ]} /></Form.Item>
+          <Form.Item noStyle shouldUpdate={(before, after) => before.joinSource !== after.joinSource}>{({ getFieldValue }) =>
+            getFieldValue('joinSource') === 'SYNCED' ? <FacebookJoinGroupPicker groups={groups.data ?? []} loading={groups.isLoading} />
+              : <Form.Item name="groupUrls" label="Link nhóm (mỗi dòng một link)" extra="Tối đa 100 nhóm. Link trùng sẽ được gộp." rules={[{ validator: async (_, value: string | undefined) => {
+                resolveJoinGroupUrls({ groupUrls: value }, []);
+              } }]}><Input.TextArea rows={7} placeholder={'https://www.facebook.com/groups/123456/\nhttps://www.facebook.com/groups/ten-nhom/'} /></Form.Item>}
+          </Form.Item>
+          {intervalField}
+        </> : null}
         {mode === 'post' ? <>
           <Form.Item name="text" label="Nội dung bài viết" dependencies={['mediaAssetIds']} rules={[{ max: 20000 }, ({ getFieldValue }) => ({ validator: (_, value) => value?.trim() || getFieldValue('mediaAssetIds')?.length ? Promise.resolve() : Promise.reject(new Error('Nhập nội dung hoặc chọn ít nhất một ảnh')) })]}><Input.TextArea rows={5} showCount maxLength={20000} placeholder="Nhập nội dung bài viết..." /></Form.Item>
           <Form.Item name="mediaAssetIds" label="Ảnh đính kèm"><FacebookImagePicker disabled={busy} onUploadingChange={setUploadingImages} /></Form.Item>
