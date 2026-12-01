@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef, type ReactNode } from 'react';
+import { Dropdown } from 'antd';
 
 const forwardedKeys = new Set([
   'Backspace', 'Enter', 'Tab', 'Escape', 'Delete', 'Insert',
@@ -21,11 +22,12 @@ export function sendRemoteText(send: (command: object) => void, value: string): 
   return { sent: text.length, truncated: value.length > text.length };
 }
 
-export function RemoteViewport({ enabled, inputSize, send, children }: {
+export function RemoteViewport({ enabled, inputSize, send, children, onOpenNetwork }: {
   enabled: boolean;
   inputSize?: { width: number; height: number };
   send: (command: object) => void;
   children: ReactNode;
+  onOpenNetwork?: () => void;
 }) {
   const viewport = useRef<HTMLDivElement>(null);
 
@@ -83,6 +85,7 @@ export function RemoteViewport({ enabled, inputSize, send, children }: {
       schedule();
     };
     const down = (event: PointerEvent) => {
+      if (event.button === 2 && onOpenNetwork) return;
       if (![0, 1, 2].includes(event.button) || !event.isPrimary || !inside(event)) return;
       event.preventDefault(); flush();
       element.focus({ preventScroll: true });
@@ -139,9 +142,12 @@ export function RemoteViewport({ enabled, inputSize, send, children }: {
       window.removeEventListener('blur', release);
       document.removeEventListener('visibilitychange', visibility);
     };
-  }, [enabled, inputSize?.height, inputSize?.width, send]);
+  }, [enabled, inputSize?.height, inputSize?.width, send, onOpenNetwork]);
 
-  return <div ref={viewport} className="browser-viewport" tabIndex={0} role="application" aria-label="Trình duyệt điều khiển từ xa" aria-disabled={!enabled}
+  return <Dropdown trigger={['contextMenu']} disabled={!enabled || !onOpenNetwork}
+    getPopupContainer={trigger => (trigger.closest('.remote-shell') as HTMLElement | null) ?? document.body}
+    menu={{ items: [{ key: 'network', label: 'Mở Network của tab này', onClick: onOpenNetwork }] }}>
+    <div ref={viewport} className="browser-viewport" tabIndex={0} role="application" aria-label="Trình duyệt điều khiển từ xa" aria-disabled={!enabled}
     onPaste={event => {
       if (!enabled) return;
       const text = event.clipboardData.getData('text/plain');
@@ -152,6 +158,7 @@ export function RemoteViewport({ enabled, inputSize, send, children }: {
     }}
     onKeyDown={event => {
       if (!enabled) return;
+      if (event.key === 'F12' && onOpenNetwork) { event.preventDefault(); onOpenNetwork(); return; }
       const shortcut = event.ctrlKey || event.metaKey || event.altKey;
       const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
       // Keep paste in the local browser so its clipboard data reaches onPaste,
@@ -179,5 +186,5 @@ export function RemoteViewport({ enabled, inputSize, send, children }: {
       } else if (event.key.length === 1) {
         event.preventDefault(); sendRemoteText(send, event.key);
       }
-    }}>{children}</div>;
+    }}>{children}</div></Dropdown>;
 }

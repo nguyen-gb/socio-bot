@@ -40,6 +40,8 @@ const remoteNamedKeySchema = z.enum([
 ]);
 
 export const remoteBrowserCommandSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('network'), action: z.enum(['start', 'stop', 'clear', 'state']) }),
+  z.object({ type: z.literal('networkDetail'), requestId: z.uuid() }),
   z.object({ type: z.literal('browserState') }),
   z.object({ type: z.literal('uploadImages'), chooserId: z.uuid(), tabId: z.uuid(), mediaIds: z.array(z.uuid()).min(1).max(10).refine(ids => new Set(ids).size === ids.length) }),
   z.object({ type: z.literal('cancelFileChooser'), chooserId: z.uuid() }),

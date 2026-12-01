@@ -99,6 +99,31 @@ may be recognized from body text, but normal longer feeds are ignored.
 challenge handling without contacting the live platform. This is intentionally
 restricted to non-production environments.
 
+### Network diagnostics in the remote browser
+
+Open **Network** (toolbar, F12, or right-click → Network) before reproducing an issue.
+This is a bounded, read-only Network panel, not the native Chrome DevTools window.
+It observes the active manual tab using a separate authenticated-session-owned CDP
+connection. It does not expose a debugging port, accept arbitrary CDP commands,
+intercept requests, disable cache, change proxies or modify browser launch options.
+
+The panel keeps the last 150 request hops, including redirects and failures, in memory.
+Filter by URL, Fetch/XHR or errors; select a request to view headers, captured payload
+and text response. Header capture is limited to 100 fields/16 KB per direction and
+is not a raw wire dump. Request payload and displayed text bodies are capped at 65,536
+characters; response bodies over 512 KB and binary media are not fetched. Chrome may
+evict bodies across navigation or when its 4 MB diagnostic buffer fills. WebSocket
+frames and traffic from separate worker/out-of-process iframe targets are not included.
+Headers and payload can contain credentials: redact before sharing screenshots.
+
+Closing the panel, changing tabs, ending the session, or 45 seconds without a panel
+heartbeat stops collection and clears the buffer. No captures are stored in the database
+or object storage. Events use the existing authenticated WebSocket/Redis relay.
+Capture only runs in manual remote sessions, never campaign automation. Deploy web and
+browser-worker together and open a fresh session; no database migration is needed.
+Set `REMOTE_NETWORK_BROWSER_TEST=1` to include the localhost Chrome capture/UI fixtures
+in the worker tests (no social accounts or live sites are used).
+
 ### Local images and videos in the remote browser
 
 In a manual remote session, click the site's photo/video/file button, then choose files

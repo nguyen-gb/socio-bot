@@ -2,6 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createLoginSessionSchema, remoteBrowserCommandSchema } from './sessions';
 
+test('network commands are allowlisted and details use scoped opaque IDs, never CDP methods', () => {
+  for (const action of ['start', 'stop', 'clear', 'state']) assert.equal(remoteBrowserCommandSchema.safeParse({ type: 'network', action }).success, true);
+  assert.equal(remoteBrowserCommandSchema.safeParse({ type: 'network', action: 'Network.setBlockedURLs' }).success, false);
+  assert.equal(remoteBrowserCommandSchema.safeParse({ type: 'networkDetail', requestId: '00000000-0000-4000-8000-000000000001' }).success, true);
+  assert.equal(remoteBrowserCommandSchema.safeParse({ type: 'networkDetail', requestId: 'browser-other-tab' }).success, false);
+});
+
 test('remote uploads accept bounded media references, never raw file paths', () => {
   const id = '00000000-0000-4000-8000-000000000001';
   const command = { type: 'uploadImages', chooserId: id, tabId: id, mediaIds: [id] };

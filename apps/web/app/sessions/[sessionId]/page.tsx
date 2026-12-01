@@ -11,6 +11,7 @@ import { RemoteViewport, sendRemoteText } from '../remote-viewport';
 import { RemoteFrame, type RemoteFrameHandle } from '../remote-frame';
 import { SessionRenewalPrompt } from '../session-renewal-prompt';
 import { RemoteImageUpload, type RemoteChooser } from '../remote-image-upload';
+import { RemoteNetworkPanel, type RemoteNetworkHandle } from '../remote-network';
 import { useToast, useToastError, useToastNotice } from '../../toast';
 
 interface LoginSession {
@@ -80,6 +81,9 @@ export default function LoginSessionPage() {
   const shell = useRef<HTMLDivElement>(null);
   const [fullscreen, setFullscreen] = useState(false);
   const [fileChooser, setFileChooser] = useState<RemoteChooser>();
+  const [networkOpen, setNetworkOpen] = useState(false);
+  const networkView = useRef<RemoteNetworkHandle>(null);
+  const openNetwork = useCallback(() => setNetworkOpen(true), []);
   useEffect(() => {
     const changed = () => setFullscreen(document.fullscreenElement === shell.current);
     document.addEventListener('fullscreenchange', changed);
@@ -132,6 +136,7 @@ export default function LoginSessionPage() {
       if (disposed || closeRequestedRef.current) return;
       try {
         const payload = JSON.parse(String(event.data)) as FrameMessage | BrowserState | ClipboardMessage | { type: string; activeTabId?: string; message?: string };
+        if (payload.type === 'networkState' || payload.type === 'networkDetail') networkView.current?.receive(payload);
         if (payload.type === 'fileChooser') {
           const chooser = payload as unknown as RemoteChooser;
           setFileChooser(previous => previous?.chooserId === chooser.chooserId ? previous : chooser);
@@ -185,6 +190,7 @@ export default function LoginSessionPage() {
     };
     socket.onerror = () => { if (!disposed && !closeRequestedRef.current) setConnection('reconnecting'); };
     socket.onclose = (event) => {
+      networkView.current?.reset();
       setFileChooser(undefined);
       if (socketRef.current === socket) socketRef.current = null;
       if (disposed) return;
@@ -229,6 +235,15 @@ export default function LoginSessionPage() {
     if (socketRef.current?.readyState === WebSocket.OPEN) socketRef.current.send(JSON.stringify(command));
   };
   const connected = !terminal && !stopping && connection === 'connected';
+  useEffect(() => {
+    if (!connected) return;
+    const shortcut = (event: KeyboardEvent) => {
+      if (event.key !== 'F12') return;
+      event.preventDefault(); event.stopPropagation(); setNetworkOpen(value => !value);
+    };
+    document.addEventListener('keydown', shortcut, true);
+    return () => document.removeEventListener('keydown', shortcut, true);
+  }, [connected]);
   const navigate = () => {
     const value = address.trim();
     if (!value) return;
@@ -324,6 +339,8 @@ export default function LoginSessionPage() {
 
 
       <div ref={shell} className={`remote-shell${fullscreen ? ' is-fullscreen' : ''}`}>
+      <RemoteNetworkPanel ref={networkView} open={networkOpen} connected={connected} tabId={browserState?.activeTabId}
+        onClose={() => setNetworkOpen(false)} send={send} container={() => shell.current ?? document.body} />
       {connected && fileChooser ? <RemoteImageUpload key={fileChooser.chooserId} chooser={fileChooser}
         container={() => shell.current ?? document.body}
         onCancel={() => { control({ type: 'cancelFileChooser', chooserId: fileChooser.chooserId }); setFileChooser(undefined); }}
@@ -352,6 +369,7 @@ export default function LoginSessionPage() {
           <Tooltip title={fullscreen ? 'Thoát toàn màn hình' : 'Toàn màn hình'}><Button type="text" aria-label={fullscreen ? 'Thoát toàn màn hình' : 'Toàn màn hình'} icon={<Icon name={fullscreen ? 'collapse' : 'expand'} />} onClick={() => void toggleFullscreen()} /></Tooltip>
         </div>
         <div className="browser-toolbar">
+          <Button disabled={!connected} onClick={openNetwork}>Network</Button>
           <Tooltip title="Quay lại"><Button type="text" aria-label="Quay lại trang trước" icon={<Icon name="back" />} disabled={!connected || !browserState?.canGoBack} onClick={() => control({ type: 'navigation', action: 'back' })} /></Tooltip>
           <Tooltip title="Tiến tới"><Button type="text" aria-label="Tiến tới trang sau" icon={<Icon name="arrow" />} disabled={!connected || !browserState?.canGoForward} onClick={() => control({ type: 'navigation', action: 'forward' })} /></Tooltip>
           <Tooltip title="Tải lại trang"><Button type="text" aria-label="Tải lại trang" icon={<Icon name="refresh" />} disabled={!connected} onClick={() => control({ type: 'navigation', action: 'reload' })} /></Tooltip>
@@ -360,7 +378,7 @@ export default function LoginSessionPage() {
           </form>
           <Tooltip title="Kết nối lại màn hình"><Button aria-label="Kết nối lại màn hình" type="text" icon={<Icon name="test" />} onClick={() => setConnectionAttempt(value => value + 1)} disabled={terminal || stopping} /></Tooltip>
         </div>
-        <RemoteViewport enabled={connected && Boolean(frame)} inputSize={frameInputSize} send={send}>
+        <RemoteViewport enabled={connected && Boolean(frame)} inputSize={frameInputSize} send={send} onOpenNetwork={openNetwork}>
           {!terminal && !session.error ? <RemoteFrame ref={frameView} onReady={frameReady} /> : null}
           {terminal ? <div className="browser-loading"><Icon name="close" size={32} /><strong>Phiên trình duyệt đã kết thúc</strong><small>Mở phiên mới từ Profiles để tiếp tục.</small></div> : session.error ? <div className="browser-loading"><strong>Không thể tải phiên trình duyệt</strong><small>Kiểm tra kết nối hoặc quay về Profiles.</small></div> : frame ? null : (
             <div className="browser-loading">
@@ -371,7 +389,7 @@ export default function LoginSessionPage() {
           )}
         </RemoteViewport>
         <div className="remote-actions">
-        <div className="remote-actions-heading"><strong>Điều khiển nhanh</strong><span>Hỗ trợ Ctrl+A/C/V/X/Z/Y/F, phím điều hướng, Delete, Insert và F1–F12</span></div>
+        <div className="remote-actions-heading"><strong>Điều khiển nhanh</strong><span>Ctrl+A/C/V/X/Z/Y, phím điều hướng, Delete, Insert · F12 hoặc chuột phải để mở Network</span></div>
         <Flex gap={8} className="remote-input" wrap="wrap">
           <Input
             aria-label="Nội dung gửi vào trình duyệt"

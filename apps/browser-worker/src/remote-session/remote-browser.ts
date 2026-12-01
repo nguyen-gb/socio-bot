@@ -3,6 +3,7 @@ import type { BrowserContext, CDPSession, Page } from 'playwright';
 import { withDeadline } from '@socio/browser-runtime';
 import type { RemoteBrowserCommand } from '@socio/contracts';
 import { RemoteFileChooser } from './remote-file-chooser';
+import { RemoteNetwork } from './remote-network';
 
 /** One interactive browser context, never tabs from another profile/session. */
 export class RemoteBrowser {
@@ -10,6 +11,7 @@ export class RemoteBrowser {
   activeId = '';
   cdp!: CDPSession;
   readonly files: RemoteFileChooser;
+  private network?: RemoteNetwork;
   private fileListeners = new Map<Page, () => void>();
   private context: BrowserContext;
   private tail = Promise.resolve();
@@ -56,6 +58,7 @@ export class RemoteBrowser {
     const id = this.track(page);
     if (this.activeId === id) { await this.state(true); return; }
     this.files.clear();
+    await this.network?.dispose(); this.network = undefined;
     if (this.cdp) {
       await this.release(this.cdp).catch(() => undefined);
       await withDeadline(this.cdp.detach(), 2000, 'Detach timed out').catch(() => undefined);
@@ -127,6 +130,18 @@ export class RemoteBrowser {
   get activePage() { return this.pages.get(this.activeId); }
   async command(command: RemoteBrowserCommand): Promise<boolean> {
     const page = this.activePage;
+    if (command.type === 'network') {
+      if (command.action === 'stop') { await this.network?.dispose(); this.network = undefined; }
+      else if (command.action === 'start' && page) {
+        if (!this.network?.active) {
+          this.network = new RemoteNetwork(await this.context.newCDPSession(page), this.activeId, this.emit);
+          await this.network.start();
+        } else this.network.state();
+      } else if (command.action === 'clear') this.network?.clear();
+      else this.network?.state();
+      return true;
+    }
+    if (command.type === 'networkDetail') { void this.network?.detail(command.requestId).catch(() => undefined); return true; }
     if (command.type === 'browserState') { this.files.state(); void this.state(true).catch(() => undefined); return true; }
     if (command.type === 'cancelFileChooser') { this.files.clear(command.chooserId); return true; }
     if (command.type === 'newTab') {
@@ -171,6 +186,7 @@ export class RemoteBrowser {
   }
   async dispose() {
     this.disposed = true; clearInterval(this.timer);
+    await this.network?.dispose(); this.network = undefined;
     this.files.clear();
     for (const cleanup of this.fileListeners.values()) cleanup();
     this.fileListeners.clear();

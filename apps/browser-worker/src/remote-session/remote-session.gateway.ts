@@ -137,7 +137,8 @@ export class RemoteSessionGateway implements OnModuleDestroy {
         registered.relayFrames?.offer(encoded);
         return;
       }
-      for (const client of registered.clients) if (client.readyState === WebSocket.OPEN) client.send(encoded);
+      for (const client of registered.clients) if (client.readyState === WebSocket.OPEN
+        && (message['type'] !== 'networkState' || client.bufferedAmount < 512 * 1024)) client.send(encoded);
       void this.publisher?.publish(relayChannel(sessionId, 'output'), encoded);
     }, cdp => this.queueCommand(cdp, '{"type":"release"}'));
     const registered: RegisteredSession = { browser, clients: new Set(),
@@ -290,7 +291,7 @@ export class RemoteSessionGateway implements OnModuleDestroy {
           this.frameWriters.get(client)?.clear();
           client.send(message);
         }
-        else client.send(message);
+        else if (output.type !== 'networkState' || client.bufferedAmount < 512 * 1024) client.send(message);
       }
     }
   }
