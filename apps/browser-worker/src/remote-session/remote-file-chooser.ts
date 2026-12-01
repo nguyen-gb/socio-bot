@@ -51,10 +51,10 @@ export class RemoteFileChooser {
     const pending = this.pending;
     if (!pending || pending.id !== id || pending.tabId !== tabId || this.activeTab() !== tabId
       || pending.chooser.page().isClosed() || Date.now() >= pending.expiresAt) {
-      throw new Error('Ô chọn ảnh đã hết hiệu lực. Hãy bấm chọn ảnh trên trang một lần nữa.');
+      throw new Error('Ô chọn file đã hết hiệu lực. Hãy bấm chọn ảnh/video trên trang một lần nữa.');
     }
     if (count < 1 || count > 10 || (!pending.chooser.isMultiple() && count > 1)) {
-      throw new Error('Số ảnh không phù hợp với ô chọn file (tối đa 10 ảnh).');
+      throw new Error('Số file không phù hợp với ô chọn file (tối đa 10 file).');
     }
     return pending;
   }
@@ -66,6 +66,14 @@ export class RemoteFileChooser {
       && input.isConnected && input.type === 'file' && !input.disabled && !input.webkitdirectory);
     this.assertCurrent(id, tabId, files.length);
     if (!valid) throw new Error('Ô chọn file không còn khả dụng hoặc yêu cầu chọn thư mục.');
+    const accept = (await element.getAttribute('accept') ?? '').toLowerCase().split(',').map(type => type.trim()).filter(Boolean);
+    this.assertCurrent(id, tabId, files.length);
+    if (accept.length && files.some(file => !accept.some(type => type === file.mimeType
+      || type === '*/*' || (type.endsWith('/*') && file.mimeType.startsWith(type.slice(0, -1)))
+      || (type.startsWith('.') && (file.name.toLowerCase().endsWith(type)
+        || (type === '.jpeg' && file.mimeType === 'image/jpeg')))))) {
+      throw new Error('Ô upload này trên trang không nhận loại file đã chọn. Hãy mở đúng nút chọn ảnh/video.');
+    }
     // Consume before awaiting so retries cannot attach files twice.
     this.pending = undefined;
     clearTimeout(this.timer);

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { BadRequestException, Inject, Injectable, NotFoundException } from '@nestjs/common';
-import { FACEBOOK_IMAGE_MAX_BYTES, FACEBOOK_IMAGE_TYPES, imageContentType } from '@socio/contracts';
+import { FACEBOOK_IMAGE_MAX_BYTES, FACEBOOK_IMAGE_TYPES, imageContentType, REMOTE_VIDEO_MAX_BYTES, remoteMediaContentType } from '@socio/contracts';
 import type { ObjectStorage } from '@socio/object-storage';
 import { PrismaService } from '../database/prisma.service';
 import { OBJECT_STORAGE } from '../storage/object-storage.module';
@@ -20,6 +20,10 @@ export class MediaService {
   ) {}
 
   async create(organizationId: string, file: UploadedMedia) {
+    if (file.mimetype === 'video/mp4' && (file.buffer.length > REMOTE_VIDEO_MAX_BYTES
+      || remoteMediaContentType(file.buffer) !== 'video/mp4')) {
+      throw new BadRequestException('Video phải là MP4 hợp lệ, tối đa 25 MB/video.');
+    }
     if (file.mimetype.startsWith('image/') && (imageContentType(file.buffer) !== file.mimetype
       || file.buffer.length > FACEBOOK_IMAGE_MAX_BYTES)) {
       throw new BadRequestException('Ảnh phải là JPG/PNG/WebP hợp lệ, tối đa 10 MB/ảnh.');

@@ -2,6 +2,7 @@
 
 import { Alert, Button, Modal, Space, Typography } from 'antd';
 import { useEffect, useRef, useState } from 'react';
+import { REMOTE_UPLOAD_ACCEPT, remoteUploadError } from './remote-upload-validation';
 
 export interface RemoteChooser { chooserId: string; tabId: string; multiple: boolean }
 
@@ -39,7 +40,7 @@ export function RemoteImageUpload({ chooser, send, onCancel, container }: {
           const response = await fetch('/api/media', { method: 'POST', body, signal: controller.current.signal });
           const payload = await response.json().catch(() => ({}));
           if (!response.ok || typeof payload.id !== 'string') throw new Error(
-            typeof payload.message === 'string' ? payload.message : 'Không tải được ảnh. Kiểm tra kết nối, quyền upload và giới hạn dung lượng của server.');
+            typeof payload.message === 'string' ? payload.message : 'Không tải được file. Kiểm tra kết nối, quyền upload và giới hạn dung lượng của server.');
           id = payload.id as string;
           uploaded.current.set(file, id);
         }
@@ -47,7 +48,7 @@ export function RemoteImageUpload({ chooser, send, onCancel, container }: {
       }
       if (!alive.current) return;
       if (!send({ type: 'uploadImages', chooserId: chooser.chooserId, tabId: chooser.tabId, mediaIds: ids })) {
-        throw new Error('Đã mất kết nối với trình duyệt. Hãy kết nối lại rồi chọn ảnh trên trang.');
+        throw new Error('Đã mất kết nối với trình duyệt. Hãy kết nối lại rồi chọn ảnh/video trên trang.');
       }
       // The server acknowledgement closes this dialog; uploading is not posting.
     } catch (caught) {
@@ -58,7 +59,7 @@ export function RemoteImageUpload({ chooser, send, onCancel, container }: {
     } finally { clearTimeout(timeout); }
   };
 
-  return <Modal open title="Chọn ảnh từ máy của bạn" getContainer={container} onCancel={onCancel}
+  return <Modal open title="Chọn ảnh hoặc video từ máy của bạn" getContainer={container} onCancel={onCancel}
     maskClosable={false} footer={<Space>
       <Button onClick={onCancel}>Hủy</Button>
       <Button type="primary" loading={busy} disabled={!files.length} onClick={() => void upload()}>
@@ -67,18 +68,19 @@ export function RemoteImageUpload({ chooser, send, onCancel, container }: {
     </Space>}>
     <Space orientation="vertical" size={16} style={{ width: '100%' }}>
       <Typography.Paragraph style={{ margin: 0 }}>
-        JPG, PNG, WebP · Tối đa 10 MB/ảnh{chooser.multiple ? ', 10 ảnh/lần' : ', 1 ảnh/lần'}.
-        Ảnh được lưu trong thư viện workspace. Sau khi ảnh xuất hiện trên trang, bạn tự bấm Đăng/Gửi nếu cần.
+        JPG, PNG, WebP: tối đa 10 MB/ảnh. MP4: tối đa 25 MB/video.
+        {' '}{chooser.multiple ? 'Tối đa 10 file/lần, tổng 100 MB.' : 'Tối đa 1 file/lần.'}
+        {' '}Trang đích phải hỗ trợ loại file bạn chọn. File được lưu trong thư viện workspace.
+        Sau khi file xuất hiện trên trang, bạn tự bấm Đăng/Gửi nếu cần.
       </Typography.Paragraph>
-      <input type="file" aria-label="Chọn ảnh trên máy" accept="image/jpeg,image/png,image/webp"
+      <input type="file" aria-label="Chọn ảnh hoặc video trên máy" accept={REMOTE_UPLOAD_ACCEPT}
         multiple={chooser.multiple} disabled={busy} style={{ maxWidth: '100%' }} onChange={event => {
           const selected = Array.from(event.target.files ?? []);
-          const invalid = selected.length > (chooser.multiple ? 10 : 1) || selected.some(file =>
-            !['image/jpeg', 'image/png', 'image/webp'].includes(file.type) || file.size === 0 || file.size > 10 * 1024 * 1024);
-          setFiles(invalid ? [] : selected);
-          setError(invalid ? 'Chỉ chọn JPG/PNG/WebP hợp lệ, tối đa 10 MB/ảnh và đúng số lượng cho phép.' : '');
+          const validationError = remoteUploadError(selected, chooser.multiple);
+          setFiles(validationError ? [] : selected);
+          setError(validationError);
         }} />
-      {files.length ? <Typography.Text type="secondary">Đã chọn {files.length} ảnh.</Typography.Text> : null}
+      {files.length ? <Typography.Text type="secondary">Đã chọn {files.length} file.</Typography.Text> : null}
       {error ? <Alert type="error" showIcon title={error} /> : null}
     </Space>
   </Modal>;

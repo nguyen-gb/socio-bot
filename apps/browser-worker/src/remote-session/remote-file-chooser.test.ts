@@ -6,12 +6,12 @@ import { RemoteFileChooser } from './remote-file-chooser';
 import { RemoteBrowser } from './remote-browser';
 
 const file = { name: 'test.png', mimeType: 'image/png', buffer: Buffer.from('png') };
-function fixture(multiple = true) {
+function fixture(multiple = true, accept = '') {
   const page = Object.assign(new EventEmitter(), { isClosed: () => false });
   let active = 'tab';
   const events: any[] = [], calls: any[] = [];
   let valid = true;
-  const element = { evaluate: async () => valid, dispose: async () => {} };
+  const element = { evaluate: async () => valid, getAttribute: async () => accept, dispose: async () => {} };
   const chooser = { page: () => page, element: () => element, isMultiple: () => multiple,
     setFiles: async (...args: unknown[]) => { calls.push(args); } };
   const files = new RemoteFileChooser(message => events.push(message), () => active);
@@ -51,7 +51,7 @@ test('reject multiple files in single chooser, detached elements and expired cho
   const f = fixture(false);
   try {
     const id = f.open();
-    await assert.rejects(f.files.apply(id, 'tab', [file, file]), /Số ảnh/);
+    await assert.rejects(f.files.apply(id, 'tab', [file, file]), /Số file/);
     f.detach();
     await assert.rejects(f.files.apply(id, 'tab', [file]), /không còn khả dụng/);
     (f.files as any).pending.expiresAt = Date.now() - 1;
@@ -69,7 +69,24 @@ test('background chooser ignored and listeners cleaned on dispose', () => {
   assert.equal(f.page.listenerCount('framenavigated'), 0);
 });
 
-test('actual Patchright Chrome: remote startup, local file chooser and image input without submit', {
+test('native accept restrictions reject video in an image-only chooser and allow MP4 in video chooser', async () => {
+  const video = { name: 'clip.mp4', mimeType: 'video/mp4', buffer: Buffer.from('video') };
+  for (const accept of ['image/*', 'video/*', '.mp4', 'image/png, video/mp4', '']) {
+    const f = fixture(true, accept);
+    try {
+      const pending = f.open();
+      if (accept === 'image/*') {
+        await assert.rejects(f.files.apply(pending, 'tab', [video]), /không nhận loại file/);
+        assert.equal(f.calls.length, 0);
+      } else {
+        await f.files.apply(pending, 'tab', [video]);
+        assert.equal(f.calls.length, 1);
+      }
+    } finally { f.cleanup(); }
+  }
+});
+
+test('actual Patchright Chrome: remote startup, image and video inputs without submit', {
   skip: process.env.REMOTE_UPLOAD_BROWSER_TEST !== '1', timeout: 30_000,
 }, async () => {
   const runtimeRequire = createRequire(require.resolve('@socio/browser-runtime'));
@@ -90,6 +107,16 @@ test('actual Patchright Chrome: remote startup, local file chooser and image inp
     assert.ok(pending);
     await remote.files.apply(pending.chooserId, pending.tabId, [file]);
     assert.deepEqual(await page.locator('input').evaluate((input: HTMLInputElement) => Array.from(input.files ?? []).map(f => ({ name: f.name, size: f.size }))), [{ name: file.name, size: file.buffer.length }]);
+    assert.equal(await page.evaluate(() => (window as any).submitted), false);
+    // Exercise a video input in the same manual browser, without external uploads/posts.
+    await page.locator('input').evaluate((input: HTMLInputElement) => { input.accept = 'video/*'; input.value = ''; });
+    const videoEvent = page.waitForEvent('filechooser');
+    await page.locator('input').click();
+    await videoEvent;
+    const videoPending = messages.filter(message => message.type === 'fileChooser').at(-1);
+    const video = { name: 'clip.mp4', mimeType: 'video/mp4', buffer: Buffer.from('00000018667479706d703432000000006d70343269736f6d000000086d646174', 'hex') };
+    await remote.files.apply(videoPending.chooserId, videoPending.tabId, [video]);
+    assert.deepEqual(await page.locator('input').evaluate((input: HTMLInputElement) => Array.from(input.files ?? []).map(f => ({ name: f.name, type: f.type, size: f.size }))), [{ name: video.name, type: video.mimeType, size: video.buffer.length }]);
     assert.equal(await page.evaluate(() => (window as any).submitted), false);
     await remote.dispose(); remote = undefined;
     assert.equal(page.listenerCount('filechooser'), 0);

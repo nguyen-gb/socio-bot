@@ -143,8 +143,8 @@ export default function LoginSessionPage() {
         if (payload.type === 'fileUploadResult') {
           const result = payload as unknown as { chooserId: string; ok: boolean; message?: string };
           setFileChooser(previous => previous?.chooserId === result.chooserId ? undefined : previous);
-          if (result.ok) toast.success('Đã đưa ảnh vào trang. Hãy kiểm tra ảnh trước khi bấm Đăng/Gửi.');
-          else toast.error(result.message ?? 'Không thể đưa ảnh vào trang. Hãy chọn ảnh lại.');
+          if (result.ok) toast.success('Đã đưa file vào trang. Hãy kiểm tra trước khi bấm Đăng/Gửi.');
+          else toast.error(result.message ?? 'Không thể đưa file vào trang. Hãy chọn file lại.');
         }
         if (payload.type === 'tabChanging') {
           setFileChooser(undefined);

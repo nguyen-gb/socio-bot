@@ -99,14 +99,16 @@ may be recognized from body text, but normal longer feeds are ignored.
 challenge handling without contacting the live platform. This is intentionally
 restricted to non-production environments.
 
-### Local images in the remote browser
+### Local images and videos in the remote browser
 
-In a manual remote session, click the site's photo/file button, then choose images
-in Socio's local file dialog. JPG/PNG/WebP up to 10 MB each are supported, at most
-10 per selection (one for single-file inputs). Images are stored in the workspace
+In a manual remote session, click the site's photo/video/file button, then choose files
+in Socio's local file dialog. JPG/PNG/WebP up to 10 MB each and MP4 up to 25 MB each
+are supported, at most 10 files and 100 MB total per selection (one for single-file inputs).
+The site's input must accept the selected file type; its own codec/duration limits still apply.
+This does not add video support to image-only campaigns. Files are stored in the workspace
 media library via the existing authenticated HTTP upload; only media IDs travel
 over the remote WebSocket/Redis relay. The owning worker checks session lifetime,
-workspace ownership, image bytes/checksum and the exact pending file chooser.
+workspace ownership, media signatures/checksum and the exact pending file chooser.
 It attaches files with in-memory buffers, so no client filesystem path or Ubuntu
 desktop file picker is needed. It never presses the site's Post/Send button;
 sites that auto-upload on file selection will still do so.
@@ -119,7 +121,7 @@ workers should use the shared S3 configuration. An external reverse proxy must
 allow the existing `/api/media` multipart uploads (e.g. Nginx
 `client_max_body_size 30m;` to accommodate existing media limits).
 
-Deploy matching web and browser-worker builds, then open a new manual session.
+Deploy matching api, web and browser-worker builds, then open a new manual session.
 No database migration, Chromium installation or launch/sandbox changes are
 required for this feature. For the local Chrome fixture smoke test, set
 `REMOTE_UPLOAD_BROWSER_TEST=1` and run the worker's

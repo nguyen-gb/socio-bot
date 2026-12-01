@@ -330,13 +330,13 @@ export class RemoteSessionGateway implements OnModuleDestroy {
           const sessionId = [...this.sessions].find(([, value]) => value === registered)?.[0];
           let error: string | undefined;
           try {
-            if (!sessionId || !this.uploads) throw new Error('Dịch vụ tải ảnh chưa sẵn sàng.');
+            if (!sessionId || !this.uploads) throw new Error('Dịch vụ upload chưa sẵn sàng.');
             registered.browser.files.assertCurrent(command.chooserId, command.tabId, command.mediaIds.length);
             const files = await withDeadline(this.uploads.load(sessionId, command.mediaIds), 30_000,
-              'Đọc ảnh quá thời gian chờ. Hãy chọn ảnh lại sau khi kiểm tra kết nối storage.');
+              'Đọc file quá thời gian chờ. Hãy chọn file lại sau khi kiểm tra kết nối storage.');
             await registered.browser.files.apply(command.chooserId, command.tabId, files);
           } catch (caught) {
-            error = (caught instanceof Error ? caught.message.split('\n')[0] : undefined) || 'Không thể đưa ảnh vào trang.';
+            error = (caught instanceof Error ? caught.message.split('\n')[0] : undefined) || 'Không thể đưa file vào trang.';
             registered.browser.files.clear(command.chooserId);
           }
           const message = JSON.stringify({ type: 'fileUploadResult', chooserId: command.chooserId, ok: !error, message: error });
