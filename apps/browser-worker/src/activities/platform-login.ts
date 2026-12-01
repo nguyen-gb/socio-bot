@@ -195,6 +195,26 @@ export async function isPlatformChallenged(
   }
 }
 
+function isTransientVisibilityError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /expected boolean, got object|execution context was destroyed|cannot find context|frame was detached|target closed/i.test(message);
+}
+
+async function safeIsVisible(page: ManagedBrowserSession['page'], selector: string): Promise<boolean> {
+  try {
+    return await page.locator(selector).first().isVisible();
+  } catch (error) {
+    if (!isTransientVisibilityError(error)) throw error;
+    await page.waitForTimeout?.(150);
+    try {
+      return await page.locator(selector).first().isVisible();
+    } catch (retryError) {
+      if (isTransientVisibilityError(retryError)) return false;
+      throw retryError;
+    }
+  }
+}
+
 export async function isPlatformAuthenticated(session: ManagedBrowserSession, platform: SupportedPlatform): Promise<boolean> {
   let url: URL;
   try { url = new URL(session.page.url()); } catch { return false; }
@@ -208,11 +228,11 @@ export async function isPlatformAuthenticated(session: ManagedBrowserSession, pl
   // session boundary so the operator gets a retry/login-required result.
   if (platform === 'TIKTOK' && await hasUnusableTikTokDocument(session)) return false;
   if (!(await hasAuthCookie(session, platform))) return false;
-  if (await session.page.locator('input[type="password"]:visible').first().isVisible()) return false;
+  if (await safeIsVisible(session.page, 'input[type="password"]:visible')) return false;
   if (platform === 'FACEBOOK') {
-    if (await session.page.locator('input[name="email"]:visible,input[name="pass"]:visible').first().isVisible()) return false;
+    if (await safeIsVisible(session.page, 'input[name="email"]:visible,input[name="pass"]:visible')) return false;
     // Do not mistake an imported c_user on an unloaded/login page for a valid session.
-    return session.page.locator('[role="navigation"]:visible').first().isVisible();
+    return safeIsVisible(session.page, '[role="navigation"]:visible');
   }
   return true;
 }
@@ -532,14 +552,23 @@ export async function repairHostOnlyPlatformCookies(
   );
   if (!hasHostOnlyAuth) return false;
 
+  const hasSharedAuth = allCookies.some((cookie) =>
+    typeof cookie.domain === 'string'
+    && cookie.domain.toLowerCase() === scope.sharedDomain
+    && authNames.has(cookie.name)
+    && Boolean(cookie.value),
+  );
+
   const sharedKeys = new Set(
-    allCookies
-      .filter((cookie) =>
-        typeof cookie.domain === 'string'
-        && cookie.domain.toLowerCase() === scope.sharedDomain
-        && Boolean(cookie.value),
-      )
-      .map((cookie) => `${cookie.name}\u0000${cookie.path || '/'}`),
+    hasSharedAuth
+      ? allCookies
+          .filter((cookie) =>
+            typeof cookie.domain === 'string'
+            && cookie.domain.toLowerCase() === scope.sharedDomain
+            && Boolean(cookie.value),
+          )
+          .map((cookie) => `${cookie.name}\u0000${cookie.path || '/'}`)
+      : [],
   );
 
   const toPromote: BrowserCookie[] = [];
@@ -549,9 +578,12 @@ export async function repairHostOnlyPlatformCookies(
     if (sharedKeys.has(key)) continue;
     sharedKeys.add(key);
 
-    const sameSite = normalizeSameSite(cookie.sameSite);
+    const parsedSameSite = normalizeSameSite(cookie.sameSite);
+    const sameSite = platform === 'FACEBOOK' && scope.secure
+      ? (parsedSameSite === 'Strict' ? 'Strict' : 'None')
+      : parsedSameSite;
     const expires = validCookieExpires(cookie.expires);
-    const secure = sameSite === 'None' && scope.secure
+    const secure = (platform === 'FACEBOOK' && scope.secure) || (sameSite === 'None' && scope.secure)
       ? true
       : typeof cookie.secure === 'boolean'
         ? cookie.secure
@@ -604,6 +636,7 @@ export function parseCookieInput(input: string, targetUrl: string): BrowserCooki
         domain: scope.sharedDomain,
         path: '/',
         ...(scope.secure ? { secure: true } : {}),
+        ...(scope.baseDomain === 'facebook.com' && scope.secure ? { sameSite: 'None' as const } : {}),
       };
     });
   }

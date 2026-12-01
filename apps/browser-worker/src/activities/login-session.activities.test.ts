@@ -72,6 +72,7 @@ test('Facebook cookie header shares auth cookies across subdomains while preserv
       domain: '.facebook.com',
       path: '/',
       secure: true,
+      sameSite: 'None',
     },
     {
       name: 'xs',
@@ -79,6 +80,7 @@ test('Facebook cookie header shares auth cookies across subdomains while preserv
       domain: '.facebook.com',
       path: '/',
       secure: true,
+      sameSite: 'None',
     },
     {
       name: '__Host-test',
@@ -558,7 +560,7 @@ test('TikTok challenge nodes expose their visible verification text to the share
 });
 
 test('repairHostOnlyPlatformCookies promotes legacy www.facebook.com auth cookies to .facebook.com and clears host-only copies', async () => {
-  let stored: Array<{
+  type StoredCookie = {
     name: string;
     value: string;
     domain: string;
@@ -567,19 +569,20 @@ test('repairHostOnlyPlatformCookies promotes legacy www.facebook.com auth cookie
     httpOnly?: boolean;
     secure?: boolean;
     sameSite?: 'Strict' | 'Lax' | 'None';
-  }> = [
+  };
+  let stored: StoredCookie[] = [
     { name: 'c_user', value: '61594169541646', domain: 'www.facebook.com', path: '/', expires: -1, httpOnly: false, secure: true, sameSite: 'None' },
     { name: 'xs', value: 'fixture-xs', domain: 'www.facebook.com', path: '/', expires: -1, httpOnly: true, secure: true, sameSite: 'None' },
     { name: 'datr', value: 'fixture-datr', domain: 'www.facebook.com', path: '/', expires: 1900000000, httpOnly: true, secure: true },
-    { name: 'fr', value: 'already-shared', domain: '.facebook.com', path: '/', expires: 1900000000, httpOnly: true, secure: true },
-    { name: 'fr', value: 'legacy-host-fr', domain: 'www.facebook.com', path: '/', expires: 1900000000, httpOnly: true, secure: true },
+    { name: 'fr', value: 'logged-out-fr', domain: '.facebook.com', path: '/', expires: 1900000000, httpOnly: true, secure: true },
+    { name: 'fr', value: 'auth-host-fr', domain: 'www.facebook.com', path: '/', expires: 1900000000, httpOnly: true, secure: true },
     { name: '__Host-bm', value: 'keep-host', domain: 'www.facebook.com', path: '/', expires: -1, secure: true },
   ];
   const cleared: Array<{ domain?: string; name?: string; path?: string }> = [];
   const session = {
     context: {
       cookies: async () => stored,
-      addCookies: async (incoming: typeof stored) => {
+      addCookies: async (incoming: StoredCookie[]) => {
         for (const cookie of incoming) {
           stored = stored.filter(item => !(item.name === cookie.name && item.domain === cookie.domain && item.path === cookie.path));
           stored.push(cookie);
@@ -592,6 +595,7 @@ test('repairHostOnlyPlatformCookies promotes legacy www.facebook.com auth cookie
     },
   };
 
+  // Case A: no auth cookie on .facebook.com yet -> promotes all host-only cookies with sameSite: 'None'
   const repaired = await repairHostOnlyPlatformCookies(session as never, 'FACEBOOK');
   assert.equal(repaired, true);
   assert.deepEqual(
@@ -604,13 +608,162 @@ test('repairHostOnlyPlatformCookies promotes legacy www.facebook.com auth cookie
     ],
   );
   assert.equal(stored.find(c => c.name === 'c_user')?.domain, '.facebook.com');
+  assert.equal(stored.find(c => c.name === 'c_user')?.sameSite, 'None');
   assert.equal(stored.find(c => c.name === 'xs')?.domain, '.facebook.com');
   assert.equal(stored.find(c => c.name === 'datr')?.domain, '.facebook.com');
-  assert.equal(stored.find(c => c.name === 'fr')?.value, 'already-shared');
+  assert.equal(stored.find(c => c.name === 'datr')?.sameSite, 'None');
+  assert.equal(stored.find(c => c.name === 'fr')?.value, 'auth-host-fr');
   assert.equal(stored.find(c => c.name === '__Host-bm')?.domain, 'www.facebook.com');
 
   const secondPass = await repairHostOnlyPlatformCookies(session as never, 'FACEBOOK');
   assert.equal(secondPass, false);
+
+  // Case B: .facebook.com already has auth cookie -> preserves newer .facebook.com fr while clearing host-only duplicate
+  cleared.length = 0;
+  stored = [
+    { name: 'c_user', value: '61594169541646', domain: '.facebook.com', path: '/', expires: -1, secure: true, sameSite: 'None' },
+    { name: 'c_user', value: '61594169541646', domain: 'www.facebook.com', path: '/', expires: -1, secure: true, sameSite: 'None' },
+    { name: 'fr', value: 'newer-shared-fr', domain: '.facebook.com', path: '/', expires: 1900000000, secure: true, sameSite: 'None' },
+    { name: 'fr', value: 'stale-host-fr', domain: 'www.facebook.com', path: '/', expires: 1900000000, secure: true },
+  ];
+  const repairedWithSharedAuth = await repairHostOnlyPlatformCookies(session as never, 'FACEBOOK');
+  assert.equal(repairedWithSharedAuth, true);
+  assert.equal(stored.find(c => c.name === 'fr')?.value, 'newer-shared-fr');
+  assert.equal(stored.some(c => c.domain === 'www.facebook.com'), false);
+});
+
+test('isPlatformAuthenticated recovers from transient Patchright isVisible errors during navigation', async () => {
+  let passwordChecks = 0;
+  const makeSession = (failForever: boolean) => ({
+    context: {
+      cookies: async () => [{ name: 'c_user', value: '61594169541646', domain: '.facebook.com', path: '/' }],
+    },
+    page: {
+      url: () => 'https://www.facebook.com/',
+      waitForTimeout: async () => {},
+      locator: (selector: string): any => ({
+        first: () => ({
+          isVisible: async () => {
+            if (failForever) {
+              throw new Error('locator.isVisible: value: expected boolean, got object');
+            }
+            if (selector.includes('password')) {
+              passwordChecks += 1;
+              if (passwordChecks === 1) {
+                throw new Error('locator.isVisible: value: expected boolean, got object');
+              }
+              return false;
+            }
+            if (selector.includes('email')) return false;
+            return selector.includes('navigation');
+          },
+        }),
+      }),
+    },
+  });
+
+  assert.equal(await isPlatformAuthenticated(makeSession(false) as never, 'FACEBOOK'), true);
+  assert.equal(passwordChecks, 2);
+
+  await assert.doesNotReject(async () => {
+    assert.equal(await isPlatformAuthenticated(makeSession(true) as never, 'FACEBOOK'), false);
+  });
+});
+
+test('runInteractiveLoginSession skips transient visibility check errors without crashing session or marking account ERROR', async () => {
+  const original = Context.current;
+  Context.current = () => ({ heartbeat: () => {}, cancelled: new Promise(() => {}) }) as unknown as Context;
+  try {
+    const accountStatuses: string[] = [];
+    const sessionUpdates: Array<Record<string, unknown>> = [];
+    let reads = 0;
+    let navChecks = 0;
+    const page = {
+      url: () => 'https://www.facebook.com/',
+      isClosed: () => false,
+      goto: async () => {},
+      waitForTimeout: async () => {},
+      locator: (selector: string): any => ({
+        first: () => ({
+          waitFor: async () => {},
+          isVisible: async () => {
+            if (selector.includes('navigation')) {
+              navChecks += 1;
+              if (navChecks >= 2) {
+                throw new Error('locator.isVisible: value: expected boolean, got object');
+              }
+              return true;
+            }
+            return false;
+          },
+        }),
+      }),
+    };
+    const managedSession = {
+      profileId: 'profile',
+      slot: 0,
+      context: {
+        cookies: async () => [{ name: 'c_user', value: '61594169541646', domain: '.facebook.com', path: '/' }],
+        addCookies: async () => {},
+      },
+      page,
+      close: async () => {},
+    };
+    const prisma = {
+      browserSession: {
+        findUnique: async () => {
+          reads += 1;
+          if (reads > 1) {
+            return {
+              status: reads >= 5 ? 'CLOSING' : reads === 2 ? 'STARTING' : 'RUNNING',
+              expiresAt: new Date(Date.now() + 60_000),
+            };
+          }
+          return {
+            id: 'session',
+            mode: 'LOGIN',
+            profileId: 'profile',
+            profile: {
+              id: 'profile',
+              accountId: 'account',
+              metadata: {},
+              account: { status: 'READY', platform: 'FACEBOOK' },
+            },
+          };
+        },
+        update: async (input: { data: Record<string, unknown> }) => {
+          sessionUpdates.push(input.data);
+          return {};
+        },
+        updateMany: async () => ({ count: 1 }),
+      },
+      platformAccount: {
+        update: async (input: { data: { status: string } }) => {
+          accountStatuses.push(input.data.status);
+        },
+      },
+      browserProfile: { update: async () => ({}) },
+      workerSlot: { findUnique: async () => ({ id: 'slot' }), update: async () => ({}) },
+      $transaction: async (operations: any[]) => Promise.all(operations),
+    };
+    const service = new LoginSessionActivities(
+      prisma as never,
+      { withLease: async (_: string, run: any) => run() } as never,
+      { workerId: 'worker' } as never,
+      { register: async () => {}, unregister: async () => {}, getPlatformPage: () => page } as never,
+      { restore: async () => {}, capture: async () => {} } as never,
+      {} as never,
+      { get: (name: string) => name === 'remoteSessionPublicUrl' ? 'ws://localhost:3010' : true } as never,
+      { openProfile: async () => managedSession } as never,
+    );
+
+    const result = await service.runInteractiveLoginSession({ sessionId: 'session' });
+    assert.equal(result.status, 'CLOSED');
+    assert.equal(accountStatuses.includes('ERROR'), false);
+    assert.equal(sessionUpdates.some(update => update.status === 'CRASHED'), false);
+  } finally {
+    Context.current = original;
+  }
 });
 
 test('real Chromium shares parsed Facebook cookies and repaired legacy host-only cookies with accountscenter.facebook.com', async () => {

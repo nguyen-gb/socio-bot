@@ -190,7 +190,12 @@ export class LoginSessionActivities {
               const authenticated = await withDeadline(isPlatformAuthenticated(checking, platform), 10_000, 'Browser login check timed out');
               if (!authenticated && platform === 'TIKTOK') await this.logTikTokAuthenticationDiagnostics(checking);
               status = authenticated ? 'READY' : await withDeadline(isPlatformChallenged(checking, platform), 5_000, 'Browser challenge check timed out') ? 'CHALLENGED' : 'LOGIN_REQUIRED';
-            } catch (error) { if (!platformPage.isClosed()) throw error; }
+            } catch (error) {
+              if (!platformPage.isClosed() && !managed.signal?.aborted) {
+                const message = error instanceof Error ? error.message : String(error);
+                this.logger.warn(`Interactive login status check skipped during navigation: ${message}`);
+              }
+            }
           }
           if (status !== reportedStatus) {
             await this.prisma.platformAccount.update({
