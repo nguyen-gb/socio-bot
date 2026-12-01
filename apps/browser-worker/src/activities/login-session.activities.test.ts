@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
+import { BrowserRuntime } from '@socio/browser-runtime';
 import { Context } from '@temporalio/activity';
 import { LoginSessionActivities, parseCookieInput } from './login-session.activities';
-import { initializePlatformSession, isPlatformAuthenticated, isPlatformChallenged, platformHomeUrl, profileFingerprintSettings, proxyLocaleEnvironment } from './platform-login';
+import { initializePlatformSession, isPlatformAuthenticated, isPlatformChallenged, platformHomeUrl, profileFingerprintSettings, proxyLocaleEnvironment, repairHostOnlyPlatformCookies } from './platform-login';
 
 test('proxy locale uses only a complete environment saved by a successful check', () => {
   assert.deepEqual(proxyLocaleEnvironment({
@@ -33,7 +37,7 @@ test('profile locale selects the matching platform entry URL', () => {
   assert.equal(platformHomeUrl('X', 'vi-VN'), 'https://x.com/home?lang=vi');
 });
 
-test('cookie header is scoped to the selected platform URL', () => {
+test('cookie header is scoped to the selected platform parent domain', () => {
   const cookies = parseCookieInput(
     'sessionid=abc123; csrftoken=def456',
     'https://www.instagram.com/',
@@ -42,12 +46,93 @@ test('cookie header is scoped to the selected platform URL', () => {
     {
       name: 'sessionid',
       value: 'abc123',
-      url: 'https://www.instagram.com/',
+      domain: '.instagram.com',
+      path: '/',
+      secure: true,
     },
     {
       name: 'csrftoken',
       value: 'def456',
-      url: 'https://www.instagram.com/',
+      domain: '.instagram.com',
+      path: '/',
+      secure: true,
+    },
+  ]);
+});
+
+test('Facebook cookie header shares auth cookies across subdomains while preserving __Host- and localhost scopes', () => {
+  const fbCookies = parseCookieInput(
+    'c_user=61594169541646; xs=fixture-xs; __Host-test=1',
+    'https://www.facebook.com/',
+  );
+  assert.deepEqual(fbCookies, [
+    {
+      name: 'c_user',
+      value: '61594169541646',
+      domain: '.facebook.com',
+      path: '/',
+      secure: true,
+    },
+    {
+      name: 'xs',
+      value: 'fixture-xs',
+      domain: '.facebook.com',
+      path: '/',
+      secure: true,
+    },
+    {
+      name: '__Host-test',
+      value: '1',
+      url: 'https://www.facebook.com/',
+    },
+  ]);
+
+  const localCookies = parseCookieInput(
+    'sid=local123',
+    'http://localhost:3000/',
+  );
+  assert.deepEqual(localCookies, [
+    {
+      name: 'sid',
+      value: 'local123',
+      url: 'http://localhost:3000/',
+    },
+  ]);
+});
+
+test('cookie JSON normalizes shared domains, sibling subdomains, expirationDate, and sameSite', () => {
+  const parsed = parseCookieInput(
+    JSON.stringify([
+      { name: 'c_user', value: '61594169541646', sameSite: 'no_restriction', expirationDate: 1900000000 },
+      { name: 'xs', value: 'fixture-xs', domain: 'facebook.com', sameSite: 'lax' },
+      { name: 'ac_pref', value: 'ok', domain: 'accountscenter.facebook.com', hostOnly: true, session: true, expirationDate: 1900000000 },
+    ]),
+    'https://www.facebook.com/',
+  );
+  assert.deepEqual(parsed, [
+    {
+      name: 'c_user',
+      value: '61594169541646',
+      domain: '.facebook.com',
+      path: '/',
+      expires: 1900000000,
+      secure: true,
+      sameSite: 'None',
+    },
+    {
+      name: 'xs',
+      value: 'fixture-xs',
+      domain: '.facebook.com',
+      path: '/',
+      secure: true,
+      sameSite: 'Lax',
+    },
+    {
+      name: 'ac_pref',
+      value: 'ok',
+      domain: 'accountscenter.facebook.com',
+      path: '/',
+      secure: true,
     },
   ]);
 });
@@ -470,4 +555,101 @@ test('TikTok challenge nodes expose their visible verification text to the share
   assert.equal(await isPlatformChallenged(session as never, 'TIKTOK'), true);
   assert.match(selector, /data-e2e\*="captcha"/i);
   assert.match(evaluateSource, /data-e2e\*="verify"/i);
+});
+
+test('repairHostOnlyPlatformCookies promotes legacy www.facebook.com auth cookies to .facebook.com and clears host-only copies', async () => {
+  let stored: Array<{
+    name: string;
+    value: string;
+    domain: string;
+    path: string;
+    expires?: number;
+    httpOnly?: boolean;
+    secure?: boolean;
+    sameSite?: 'Strict' | 'Lax' | 'None';
+  }> = [
+    { name: 'c_user', value: '61594169541646', domain: 'www.facebook.com', path: '/', expires: -1, httpOnly: false, secure: true, sameSite: 'None' },
+    { name: 'xs', value: 'fixture-xs', domain: 'www.facebook.com', path: '/', expires: -1, httpOnly: true, secure: true, sameSite: 'None' },
+    { name: 'datr', value: 'fixture-datr', domain: 'www.facebook.com', path: '/', expires: 1900000000, httpOnly: true, secure: true },
+    { name: 'fr', value: 'already-shared', domain: '.facebook.com', path: '/', expires: 1900000000, httpOnly: true, secure: true },
+    { name: 'fr', value: 'legacy-host-fr', domain: 'www.facebook.com', path: '/', expires: 1900000000, httpOnly: true, secure: true },
+    { name: '__Host-bm', value: 'keep-host', domain: 'www.facebook.com', path: '/', expires: -1, secure: true },
+  ];
+  const cleared: Array<{ domain?: string; name?: string; path?: string }> = [];
+  const session = {
+    context: {
+      cookies: async () => stored,
+      addCookies: async (incoming: typeof stored) => {
+        for (const cookie of incoming) {
+          stored = stored.filter(item => !(item.name === cookie.name && item.domain === cookie.domain && item.path === cookie.path));
+          stored.push(cookie);
+        }
+      },
+      clearCookies: async (filter: { domain?: string; name?: string; path?: string }) => {
+        cleared.push(filter);
+        stored = stored.filter(item => !(item.domain === filter.domain && item.name === filter.name && item.path === filter.path));
+      },
+    },
+  };
+
+  const repaired = await repairHostOnlyPlatformCookies(session as never, 'FACEBOOK');
+  assert.equal(repaired, true);
+  assert.deepEqual(
+    cleared.map(item => `${item.domain}:${item.name}:${item.path}`).sort(),
+    [
+      'www.facebook.com:c_user:/',
+      'www.facebook.com:datr:/',
+      'www.facebook.com:fr:/',
+      'www.facebook.com:xs:/',
+    ],
+  );
+  assert.equal(stored.find(c => c.name === 'c_user')?.domain, '.facebook.com');
+  assert.equal(stored.find(c => c.name === 'xs')?.domain, '.facebook.com');
+  assert.equal(stored.find(c => c.name === 'datr')?.domain, '.facebook.com');
+  assert.equal(stored.find(c => c.name === 'fr')?.value, 'already-shared');
+  assert.equal(stored.find(c => c.name === '__Host-bm')?.domain, 'www.facebook.com');
+
+  const secondPass = await repairHostOnlyPlatformCookies(session as never, 'FACEBOOK');
+  assert.equal(secondPass, false);
+});
+
+test('real Chromium shares parsed Facebook cookies and repaired legacy host-only cookies with accountscenter.facebook.com', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'socio-fb-cookie-scope-'));
+  const runtime = new BrowserRuntime(root, 1, Buffer.alloc(32, 7));
+  try {
+    const first = await runtime.openProfile({ profileId: 'parsed-scope', headless: true });
+    const parsed = parseCookieInput('c_user=61594169541646; xs=fixture-xs', 'https://www.facebook.com/');
+    await first.context.addCookies(parsed);
+    const wwwCookies = await first.context.cookies('https://www.facebook.com/');
+    const acCookies = await first.context.cookies('https://accountscenter.facebook.com/?entry_point=app_settings');
+    assert.equal(wwwCookies.find(c => c.name === 'c_user')?.value, '61594169541646');
+    assert.equal(acCookies.find(c => c.name === 'c_user')?.value, '61594169541646');
+    assert.equal(acCookies.find(c => c.name === 'xs')?.value, 'fixture-xs');
+    await first.close();
+
+    const legacy = await runtime.openProfile({ profileId: 'legacy-host-only', headless: true });
+    await legacy.context.addCookies([
+      { name: 'c_user', value: '61594169541646', url: 'https://www.facebook.com/' },
+      { name: 'xs', value: 'fixture-xs', url: 'https://www.facebook.com/' },
+    ]);
+    assert.equal(
+      (await legacy.context.cookies('https://accountscenter.facebook.com/?entry_point=app_settings')).length,
+      0,
+    );
+
+    const repaired = await repairHostOnlyPlatformCookies(legacy, 'FACEBOOK');
+    assert.equal(repaired, true);
+
+    const repairedWww = await legacy.context.cookies('https://www.facebook.com/');
+    const repairedAc = await legacy.context.cookies('https://accountscenter.facebook.com/?entry_point=app_settings');
+    assert.equal(repairedAc.find(c => c.name === 'c_user')?.value, '61594169541646');
+    assert.equal(repairedAc.find(c => c.name === 'c_user')?.domain, '.facebook.com');
+    assert.equal(repairedAc.find(c => c.name === 'xs')?.value, 'fixture-xs');
+    assert.equal(repairedAc.find(c => c.name === 'xs')?.domain, '.facebook.com');
+    assert.equal(repairedWww.some(c => c.domain === 'www.facebook.com'), false);
+    await legacy.close();
+  } finally {
+    await runtime.closeAll();
+    await rm(root, { recursive: true, force: true });
+  }
 });

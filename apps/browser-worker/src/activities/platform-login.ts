@@ -263,6 +263,7 @@ export async function initializePlatformSession(
   const fallbackUrl = platform === 'TIKTOK' && allowLoginFallback ? platformLoginUrl(platform, options.locale) : undefined;
   // Prefer the latest browser session over potentially stale imported credentials.
   // Legacy snapshots have no session-cookie sidecar, so seed missing auth cookies.
+  await repairHostOnlyPlatformCookies(session, platform);
   let importedCookies = false;
   if (credentials?.cookies && !(await hasAuthCookie(session, platform))) {
     try { await session.context.addCookies(parseCookieInput(credentials.cookies, settings.home)); importedCookies = true; }
@@ -460,32 +461,204 @@ async function attemptPasswordLogin(platform: SupportedPlatform, session: Manage
   } catch { /* Leave challenge/unrecognized forms for the operator. */ }
 }
 
+interface CookieScope {
+  targetHost: string;
+  baseDomain: string;
+  sharedDomain?: string;
+  secure: boolean;
+}
+
+function cookieScopeForUrl(targetUrl: string): CookieScope {
+  const parsed = new URL(targetUrl);
+  const targetHost = parsed.hostname.toLowerCase();
+  const secure = parsed.protocol === 'https:';
+  const isLocalOrIp = targetHost === 'localhost'
+    || targetHost.endsWith('.localhost')
+    || /^(\d{1,3}\.){3}\d{1,3}$/.test(targetHost)
+    || targetHost.includes(':');
+  const baseDomain = targetHost.replace(/^www\./, '');
+  const sharedDomain = !isLocalOrIp && baseDomain.includes('.') ? `.${baseDomain}` : undefined;
+  return { targetHost, baseDomain, sharedDomain, secure };
+}
+
+function normalizeSameSite(value: unknown): BrowserCookie['sameSite'] | undefined {
+  if (typeof value !== 'string') return undefined;
+  switch (value.trim().toLowerCase()) {
+    case 'strict':
+      return 'Strict';
+    case 'lax':
+      return 'Lax';
+    case 'none':
+    case 'no_restriction':
+      return 'None';
+    default:
+      return undefined;
+  }
+}
+
+function validCookieExpires(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && (value === -1 || value > 0)
+    ? value
+    : undefined;
+}
+
+/**
+ * Promote legacy host-only platform auth cookies (for example `www.facebook.com`)
+ * to the parent domain (`.facebook.com`) and clear host-only duplicates so
+ * sibling subdomains like `accountscenter.facebook.com` receive the session.
+ */
+export async function repairHostOnlyPlatformCookies(
+  session: ManagedBrowserSession,
+  platform: SupportedPlatform,
+): Promise<boolean> {
+  const settings = PLATFORM_LOGIN[platform];
+  const scope = cookieScopeForUrl(settings.home);
+  if (!scope.sharedDomain) return false;
+
+  const allCookies = await session.context.cookies(settings.home);
+  const hostOnlyCookies = allCookies.filter((cookie) =>
+    typeof cookie.domain === 'string'
+    && cookie.domain.toLowerCase() === scope.targetHost
+    && !cookie.name.startsWith('__Host-'),
+  );
+  if (hostOnlyCookies.length === 0) return false;
+
+  const authNames = new Set<string>([
+    ...settings.authCookies,
+    ...(platform === 'FACEBOOK' ? ['xs'] : []),
+  ]);
+  const hasHostOnlyAuth = hostOnlyCookies.some((cookie) =>
+    authNames.has(cookie.name) && Boolean(cookie.value),
+  );
+  if (!hasHostOnlyAuth) return false;
+
+  const sharedKeys = new Set(
+    allCookies
+      .filter((cookie) =>
+        typeof cookie.domain === 'string'
+        && cookie.domain.toLowerCase() === scope.sharedDomain
+        && Boolean(cookie.value),
+      )
+      .map((cookie) => `${cookie.name}\u0000${cookie.path || '/'}`),
+  );
+
+  const toPromote: BrowserCookie[] = [];
+  for (const cookie of hostOnlyCookies) {
+    const path = cookie.path || '/';
+    const key = `${cookie.name}\u0000${path}`;
+    if (sharedKeys.has(key)) continue;
+    sharedKeys.add(key);
+
+    const sameSite = normalizeSameSite(cookie.sameSite);
+    const expires = validCookieExpires(cookie.expires);
+    const secure = sameSite === 'None' && scope.secure
+      ? true
+      : typeof cookie.secure === 'boolean'
+        ? cookie.secure
+        : scope.secure;
+
+    toPromote.push({
+      name: cookie.name,
+      value: cookie.value,
+      domain: scope.sharedDomain,
+      path,
+      ...(expires !== undefined ? { expires } : {}),
+      ...(typeof cookie.httpOnly === 'boolean' ? { httpOnly: cookie.httpOnly } : {}),
+      secure,
+      ...(sameSite ? { sameSite } : {}),
+    } satisfies BrowserCookie);
+  }
+
+  if (toPromote.length > 0) {
+    await session.context.addCookies(toPromote);
+  }
+  if (typeof session.context.clearCookies === 'function') {
+    for (const cookie of hostOnlyCookies) {
+      await session.context.clearCookies({
+        domain: cookie.domain,
+        name: cookie.name,
+        path: cookie.path || '/',
+      });
+    }
+  }
+  return true;
+}
+
 export function parseCookieInput(input: string, targetUrl: string): BrowserCookie[] {
   const trimmed = input.trim();
   if (!trimmed) throw new Error('Cookie input is empty');
-  if (!trimmed.startsWith('[')) return trimmed.split(';').map(part => part.trim()).filter(Boolean).map(part => {
-    const separator = part.indexOf('=');
-    if (separator <= 0) throw new Error('Invalid cookie header');
-    return { name: part.slice(0, separator).trim(), value: part.slice(separator + 1).trim(), url: targetUrl };
-  });
+  const scope = cookieScopeForUrl(targetUrl);
+
+  if (!trimmed.startsWith('[')) {
+    return trimmed.split(';').map(part => part.trim()).filter(Boolean).map(part => {
+      const separator = part.indexOf('=');
+      if (separator <= 0) throw new Error('Invalid cookie header');
+      const name = part.slice(0, separator).trim();
+      const value = part.slice(separator + 1).trim();
+      if (name.startsWith('__Host-') || !scope.sharedDomain) {
+        return { name, value, url: targetUrl };
+      }
+      return {
+        name,
+        value,
+        domain: scope.sharedDomain,
+        path: '/',
+        ...(scope.secure ? { secure: true } : {}),
+      };
+    });
+  }
+
   const parsed = JSON.parse(trimmed) as unknown;
   if (!Array.isArray(parsed) || !parsed.length) throw new Error('Cookie JSON must be a non-empty array');
-  const targetHost = new URL(targetUrl).hostname;
   return parsed.map(entry => {
     const cookie = asRecord(entry);
     if (typeof cookie.name !== 'string' || typeof cookie.value !== 'string') throw new Error('Every cookie requires string name and value');
-    const domain = typeof cookie.domain === 'string' ? cookie.domain : undefined;
-    if (domain) {
-      const normalized = domain.replace(/^\./, '').toLowerCase();
-      if (targetHost !== normalized && !targetHost.endsWith(`.${normalized}`)) throw new Error(`Cookie domain ${domain} does not match ${targetHost}`);
+    const rawDomain = typeof cookie.domain === 'string' && cookie.domain.trim() ? cookie.domain.trim() : undefined;
+    if (rawDomain) {
+      const normalized = rawDomain.replace(/^\./, '').toLowerCase();
+      if (normalized !== scope.baseDomain && !normalized.endsWith(`.${scope.baseDomain}`)) {
+        throw new Error(`Cookie domain ${rawDomain} does not match ${scope.targetHost}`);
+      }
     }
-    const sameSite = cookie.sameSite === 'Strict' || cookie.sameSite === 'Lax' || cookie.sameSite === 'None' ? cookie.sameSite : undefined;
+
+    const path = typeof cookie.path === 'string' && cookie.path ? cookie.path : '/';
+    const isHostPrefixed = cookie.name.startsWith('__Host-');
+    const hostOnly = cookie.hostOnly === true;
+    const sameSite = normalizeSameSite(cookie.sameSite);
+    const expires = validCookieExpires(cookie.expires)
+      ?? (cookie.session === true ? undefined : validCookieExpires(cookie.expirationDate));
+
+    let location: { url: string } | { domain: string; path: string };
+    let usingUrl = false;
+    if (isHostPrefixed) {
+      location = { url: targetUrl };
+      usingUrl = true;
+    } else if (rawDomain) {
+      let domain: string;
+      if (hostOnly) domain = rawDomain.replace(/^\./, '');
+      else if (rawDomain.startsWith('.')) domain = rawDomain;
+      else if (cookie.hostOnly === false || rawDomain.toLowerCase() === scope.baseDomain) domain = `.${rawDomain.replace(/^\./, '')}`;
+      else domain = rawDomain;
+      location = { domain, path };
+    } else if (!hostOnly && scope.sharedDomain) {
+      location = { domain: scope.sharedDomain, path };
+    } else {
+      location = { url: targetUrl };
+      usingUrl = true;
+    }
+
+    const needsSecure = (sameSite === 'None' && scope.secure) || isHostPrefixed || cookie.name.startsWith('__Secure-');
+    const secure = usingUrl
+      ? (typeof cookie.secure === 'boolean' ? (needsSecure ? true : cookie.secure) : needsSecure ? true : undefined)
+      : (needsSecure ? true : typeof cookie.secure === 'boolean' ? cookie.secure : scope.secure);
+
     return {
-      name: cookie.name, value: cookie.value,
-      ...(domain ? { domain, path: typeof cookie.path === 'string' ? cookie.path : '/' } : { url: targetUrl }),
-      ...(typeof cookie.expires === 'number' ? { expires: cookie.expires } : {}),
+      name: cookie.name,
+      value: cookie.value,
+      ...location,
+      ...(expires !== undefined ? { expires } : {}),
       ...(typeof cookie.httpOnly === 'boolean' ? { httpOnly: cookie.httpOnly } : {}),
-      ...(typeof cookie.secure === 'boolean' ? { secure: cookie.secure } : {}),
+      ...(secure !== undefined ? { secure } : {}),
       ...(sameSite ? { sameSite } : {}),
     } satisfies BrowserCookie;
   });
