@@ -3,7 +3,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { Button, Card, Flex, Input, Space, Spin, Tag, Tooltip, Typography } from 'antd';
 import { useParams, useRouter } from 'next/navigation';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react';
 
 import { Icon } from '../../ui';
 import { StatusTag } from '../../admin-ui';
@@ -79,11 +79,53 @@ export default function LoginSessionPage() {
   const addressFocused = useRef(false);
   const activeTab = useRef<string | undefined>(undefined);
   const shell = useRef<HTMLDivElement>(null);
+  const workspaceRef = useRef<HTMLDivElement>(null);
   const [fullscreen, setFullscreen] = useState(false);
   const [fileChooser, setFileChooser] = useState<RemoteChooser>();
   const [networkOpen, setNetworkOpen] = useState(false);
+  const [networkDock, setNetworkDock] = useState<'right' | 'bottom'>('right');
+  const [networkCollapsed, setNetworkCollapsed] = useState(false);
+  const [networkWidth, setNetworkWidth] = useState(460);
+  const [networkHeight, setNetworkHeight] = useState(340);
+  const [narrowScreen, setNarrowScreen] = useState(false);
+  const [resizingNetwork, setResizingNetwork] = useState(false);
   const networkView = useRef<RemoteNetworkHandle>(null);
-  const openNetwork = useCallback(() => setNetworkOpen(true), []);
+  const effectiveDock: 'right' | 'bottom' = narrowScreen ? 'bottom' : networkDock;
+  const openNetwork = useCallback(() => {
+    setNetworkOpen(true);
+    setNetworkCollapsed(false);
+  }, []);
+  const toggleNetwork = useCallback(() => {
+    setNetworkOpen(open => {
+      if (!open) {
+        setNetworkCollapsed(false);
+        return true;
+      }
+      if (networkCollapsed) {
+        setNetworkCollapsed(false);
+        return true;
+      }
+      return false;
+    });
+  }, [networkCollapsed]);
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem('socio:network-dock');
+      if (saved === 'right' || saved === 'bottom') setNetworkDock(saved);
+    } catch { /* Storage can be unavailable in restricted contexts. */ }
+  }, []);
+  const handleNetworkDockChange = useCallback((nextDock: 'right' | 'bottom') => {
+    setNetworkDock(nextDock);
+    try { window.localStorage.setItem('socio:network-dock', nextDock); }
+    catch { /* Ignore persistence failure. */ }
+  }, []);
+  useEffect(() => {
+    const media = window.matchMedia('(max-width: 1099px)');
+    const sync = () => setNarrowScreen(media.matches);
+    sync();
+    media.addEventListener('change', sync);
+    return () => media.removeEventListener('change', sync);
+  }, []);
   useEffect(() => {
     const changed = () => setFullscreen(document.fullscreenElement === shell.current);
     document.addEventListener('fullscreenchange', changed);
@@ -239,11 +281,48 @@ export default function LoginSessionPage() {
     if (!connected) return;
     const shortcut = (event: KeyboardEvent) => {
       if (event.key !== 'F12') return;
-      event.preventDefault(); event.stopPropagation(); setNetworkOpen(value => !value);
+      event.preventDefault(); event.stopPropagation(); toggleNetwork();
     };
     document.addEventListener('keydown', shortcut, true);
     return () => document.removeEventListener('keydown', shortcut, true);
-  }, [connected]);
+  }, [connected, toggleNetwork]);
+
+  const startNetworkResize = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const handle = event.currentTarget;
+    const pointerId = event.pointerId;
+    handle.setPointerCapture(pointerId);
+    setResizingNetwork(true);
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const startWidth = networkWidth;
+    const startHeight = networkHeight;
+    const workspaceWidth = workspaceRef.current?.clientWidth ?? 1440;
+    const maxRightWidth = Math.max(320, Math.min(760, Math.floor(workspaceWidth * 0.56)));
+
+    const onMove = (moveEvent: PointerEvent) => {
+      if (moveEvent.pointerId !== pointerId) return;
+      if (effectiveDock === 'right') {
+        setNetworkWidth(Math.max(320, Math.min(maxRightWidth, startWidth + (startX - moveEvent.clientX))));
+      } else {
+        setNetworkHeight(Math.max(220, Math.min(620, startHeight + (startY - moveEvent.clientY))));
+      }
+    };
+
+    const finish = (endEvent: PointerEvent) => {
+      if (endEvent.pointerId !== pointerId) return;
+      setResizingNetwork(false);
+      handle.removeEventListener('pointermove', onMove);
+      handle.removeEventListener('pointerup', finish);
+      handle.removeEventListener('pointercancel', finish);
+      if (handle.hasPointerCapture(pointerId)) handle.releasePointerCapture(pointerId);
+    };
+
+    handle.addEventListener('pointermove', onMove);
+    handle.addEventListener('pointerup', finish);
+    handle.addEventListener('pointercancel', finish);
+  };
   const navigate = () => {
     const value = address.trim();
     if (!value) return;
@@ -304,8 +383,21 @@ export default function LoginSessionPage() {
   };
 
 
+  const wideWithSideNetwork = networkOpen && !networkCollapsed && effectiveDock === 'right';
+  const workspaceClassName = [
+    'browser-workspace',
+    networkOpen ? 'has-network' : '',
+    networkOpen && networkCollapsed ? 'is-collapsed' : '',
+    networkOpen && !networkCollapsed ? `is-dock-${effectiveDock}` : '',
+    resizingNetwork ? 'is-resizing' : '',
+  ].filter(Boolean).join(' ');
+  const workspaceStyle = {
+    '--network-width': `${networkWidth}px`,
+    '--network-height': `${networkHeight}px`,
+  } as CSSProperties;
+
   return (
-    <main className="session-page">
+    <main className={`session-page${wideWithSideNetwork ? ' has-network-side' : ''}`}>
       <Flex justify="space-between" align="center" wrap="wrap" gap={16}>
         <div>
           <Typography.Text className="eyebrow">PHIÊN TRÌNH DUYỆT</Typography.Text>
@@ -339,8 +431,6 @@ export default function LoginSessionPage() {
 
 
       <div ref={shell} className={`remote-shell${fullscreen ? ' is-fullscreen' : ''}`}>
-      <RemoteNetworkPanel ref={networkView} open={networkOpen} connected={connected} tabId={browserState?.activeTabId}
-        onClose={() => setNetworkOpen(false)} send={send} container={() => shell.current ?? document.body} />
       {connected && fileChooser ? <RemoteImageUpload key={fileChooser.chooserId} chooser={fileChooser}
         container={() => shell.current ?? document.body}
         onCancel={() => { control({ type: 'cancelFileChooser', chooserId: fileChooser.chooserId }); setFileChooser(undefined); }}
@@ -369,7 +459,9 @@ export default function LoginSessionPage() {
           <Tooltip title={fullscreen ? 'Thoát toàn màn hình' : 'Toàn màn hình'}><Button type="text" aria-label={fullscreen ? 'Thoát toàn màn hình' : 'Toàn màn hình'} icon={<Icon name={fullscreen ? 'collapse' : 'expand'} />} onClick={() => void toggleFullscreen()} /></Tooltip>
         </div>
         <div className="browser-toolbar">
-          <Button disabled={!connected} onClick={openNetwork}>Network</Button>
+          <Tooltip title={networkOpen ? 'Ẩn/đóng bảng Network (F12)' : 'Mở bảng Network (F12)'}>
+            <Button type={networkOpen ? 'primary' : 'default'} disabled={!connected} onClick={toggleNetwork}>Network</Button>
+          </Tooltip>
           <Tooltip title="Quay lại"><Button type="text" aria-label="Quay lại trang trước" icon={<Icon name="back" />} disabled={!connected || !browserState?.canGoBack} onClick={() => control({ type: 'navigation', action: 'back' })} /></Tooltip>
           <Tooltip title="Tiến tới"><Button type="text" aria-label="Tiến tới trang sau" icon={<Icon name="arrow" />} disabled={!connected || !browserState?.canGoForward} onClick={() => control({ type: 'navigation', action: 'forward' })} /></Tooltip>
           <Tooltip title="Tải lại trang"><Button type="text" aria-label="Tải lại trang" icon={<Icon name="refresh" />} disabled={!connected} onClick={() => control({ type: 'navigation', action: 'reload' })} /></Tooltip>
@@ -378,16 +470,43 @@ export default function LoginSessionPage() {
           </form>
           <Tooltip title="Kết nối lại màn hình"><Button aria-label="Kết nối lại màn hình" type="text" icon={<Icon name="test" />} onClick={() => setConnectionAttempt(value => value + 1)} disabled={terminal || stopping} /></Tooltip>
         </div>
-        <RemoteViewport enabled={connected && Boolean(frame)} inputSize={frameInputSize} send={send} onOpenNetwork={openNetwork}>
-          {!terminal && !session.error ? <RemoteFrame ref={frameView} onReady={frameReady} /> : null}
-          {terminal ? <div className="browser-loading"><Icon name="close" size={32} /><strong>Phiên trình duyệt đã kết thúc</strong><small>Mở phiên mới từ Profiles để tiếp tục.</small></div> : session.error ? <div className="browser-loading"><strong>Không thể tải phiên trình duyệt</strong><small>Kiểm tra kết nối hoặc quay về Profiles.</small></div> : frame ? null : (
-            <div className="browser-loading">
-              <Spin size="large" />
-              <strong>{session.data?.status === 'STARTING' ? 'Đang khởi động Chromium...' : 'Đang chờ khung hình đầu tiên...'}</strong>
-              <small>Phiên có thể cần vài giây để khôi phục profile.</small>
-            </div>
-          )}
-        </RemoteViewport>
+        <div ref={workspaceRef} className={workspaceClassName} style={workspaceStyle}>
+          <div className="browser-stage">
+            <RemoteViewport enabled={connected && Boolean(frame)} inputSize={frameInputSize} send={send} onOpenNetwork={openNetwork}>
+              {!terminal && !session.error ? <RemoteFrame ref={frameView} onReady={frameReady} /> : null}
+              {terminal ? <div className="browser-loading"><Icon name="close" size={32} /><strong>Phiên trình duyệt đã kết thúc</strong><small>Mở phiên mới từ Profiles để tiếp tục.</small></div> : session.error ? <div className="browser-loading"><strong>Không thể tải phiên trình duyệt</strong><small>Kiểm tra kết nối hoặc quay về Profiles.</small></div> : frame ? null : (
+                <div className="browser-loading">
+                  <Spin size="large" />
+                  <strong>{session.data?.status === 'STARTING' ? 'Đang khởi động Chromium...' : 'Đang chờ khung hình đầu tiên...'}</strong>
+                  <small>Phiên có thể cần vài giây để khôi phục profile.</small>
+                </div>
+              )}
+            </RemoteViewport>
+          </div>
+          {networkOpen && !networkCollapsed ? (
+            <div
+              role="separator"
+              aria-label="Thay đổi kích thước bảng Network"
+              aria-orientation={effectiveDock === 'right' ? 'vertical' : 'horizontal'}
+              className={`network-resizer${resizingNetwork ? ' is-resizing' : ''}`}
+              onPointerDown={startNetworkResize}
+            />
+          ) : null}
+          <RemoteNetworkPanel
+            ref={networkView}
+            open={networkOpen}
+            connected={connected}
+            tabId={browserState?.activeTabId}
+            dock={effectiveDock}
+            collapsed={networkCollapsed}
+            canDockRight={!narrowScreen}
+            onClose={() => setNetworkOpen(false)}
+            onDockChange={handleNetworkDockChange}
+            onCollapsedChange={setNetworkCollapsed}
+            send={send}
+            container={() => shell.current ?? document.body}
+          />
+        </div>
         <div className="remote-actions">
         <div className="remote-actions-heading"><strong>Điều khiển nhanh</strong><span>Ctrl+A/C/V/X/Z/Y, phím điều hướng, Delete, Insert · F12 hoặc chuột phải để mở Network</span></div>
         <Flex gap={8} className="remote-input" wrap="wrap">
