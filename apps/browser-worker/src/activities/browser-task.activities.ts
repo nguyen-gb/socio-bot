@@ -46,7 +46,7 @@ import type { ObjectStorage } from '@socio/object-storage';
 import { OBJECT_STORAGE } from '../storage/object-storage.providers';
 import { loadTaskImages } from '../storage/task-images';
 import { AntiCaptchaService } from '../captcha/anticaptcha.service';
-import { initializePlatformSession, isPlatformAuthenticated, isPlatformChallenged, platformHomeUrl, platformSessionStateOrigins, profileFingerprintSettings, profileLoginSettings, proxyLocaleEnvironment } from './platform-login';
+import { initializePlatformSession, isPlatformAuthenticated, isPlatformChallenged, platformHomeUrl, platformSessionStateOrigins, profileFingerprintSettings, profileLoginSettings, proxyLocaleEnvironment, refreshProxyLocaleEnvironment } from './platform-login';
 import { installTikTokImAuthBridge } from './tiktok-im-auth-bridge';
 
 const sharedTikTokSearchProfileId = 'search-tiktok-anonymous';
@@ -369,12 +369,39 @@ export class BrowserTaskActivities {
         const autoLocale = profileFingerprint?.localeMode === 'auto';
         const profileLocale = profileFingerprint?.localeMode === 'native' ? undefined : profileFingerprint?.locale;
         const assignedProxy = current.account.proxyBinding?.proxy;
-        const localeEnvironment = proxyLocaleEnvironment(assignedProxy);
+        const savedLocaleEnvironment = proxyLocaleEnvironment(assignedProxy);
+        const runtimeProxy = await toRuntimeProxy(assignedProxy, this.secrets);
+        const { environment: localeEnvironment, intelligence } = await refreshProxyLocaleEnvironment(runtimeProxy, savedLocaleEnvironment);
+        if (assignedProxy && intelligence && (
+          intelligence.timezoneId !== assignedProxy.timezoneId
+          || intelligence.locale !== assignedProxy.locale
+          || (intelligence.ip && intelligence.ip !== assignedProxy.exitIp)
+          || intelligence.latitude !== assignedProxy.latitude
+          || intelligence.longitude !== assignedProxy.longitude
+          || intelligence.ipType !== assignedProxy.ipType
+        )) {
+          void this.prisma.proxy.update({
+            where: { id: assignedProxy.id },
+            data: {
+              locale: intelligence.locale,
+              languages: intelligence.languages,
+              timezoneId: intelligence.timezoneId,
+              exitIp: intelligence.ip ?? assignedProxy.exitIp,
+              countryCode: intelligence.countryCode,
+              city: intelligence.city ?? null,
+              latitude: intelligence.latitude ?? null,
+              longitude: intelligence.longitude ?? null,
+              isp: intelligence.isp ?? null,
+              asn: intelligence.asn ?? null,
+              ipType: intelligence.ipType,
+            },
+          }).catch(() => undefined);
+        }
         result = await this.runtime.withProfile(
           {
             profileId: runtimeProfileId,
             ownerId: browserReuseKey ?? browserSession.id,
-            proxy: await toRuntimeProxy(assignedProxy, this.secrets),
+            proxy: runtimeProxy,
             headless: this.config.get('browserHeadless', { infer: true }),
             channel: this.config.get('browserChannel', { infer: true }),
             locale: undefined,

@@ -16,7 +16,7 @@ import { ProfileSnapshotsService } from '../storage/profile-snapshots.service';
 import { WorkerRegistryService } from '../worker-registry/worker-registry.service';
 import { SecretsService } from '../secrets/secrets.service';
 import { AntiCaptchaService } from '../captcha/anticaptcha.service';
-import { initializePlatformSession, isPlatformAuthenticated, isPlatformChallenged, platformHomeUrl, platformSessionStateOrigins, profileFingerprintSettings, profileLoginSettings, proxyLocaleEnvironment, PLATFORM_LOGIN, type SupportedPlatform } from './platform-login';
+import { initializePlatformSession, isPlatformAuthenticated, isPlatformChallenged, platformHomeUrl, platformSessionStateOrigins, profileFingerprintSettings, profileLoginSettings, proxyLocaleEnvironment, refreshProxyLocaleEnvironment, PLATFORM_LOGIN, type SupportedPlatform } from './platform-login';
 export { parseCookieInput } from './platform-login';
 
 @Injectable()
@@ -81,14 +81,41 @@ export class LoginSessionActivities {
         const autoLocale = profileFingerprint?.localeMode === 'auto';
         const profileLocale = profileFingerprint?.localeMode === 'native' ? undefined : profileFingerprint?.locale;
         const assignedProxy = requestedSession.profile.account.proxyBinding?.proxy;
-        const localeEnvironment = proxyLocaleEnvironment(assignedProxy);
+        const savedLocaleEnvironment = proxyLocaleEnvironment(assignedProxy);
+        const runtimeProxy = await toRuntimeProxy(assignedProxy, this.secrets);
+        const { environment: localeEnvironment, intelligence } = await refreshProxyLocaleEnvironment(runtimeProxy, savedLocaleEnvironment);
+        if (assignedProxy && intelligence && (
+          intelligence.timezoneId !== assignedProxy.timezoneId
+          || intelligence.locale !== assignedProxy.locale
+          || (intelligence.ip && intelligence.ip !== assignedProxy.exitIp)
+          || intelligence.latitude !== assignedProxy.latitude
+          || intelligence.longitude !== assignedProxy.longitude
+          || intelligence.ipType !== assignedProxy.ipType
+        )) {
+          void this.prisma.proxy.update({
+            where: { id: assignedProxy.id },
+            data: {
+              locale: intelligence.locale,
+              languages: intelligence.languages,
+              timezoneId: intelligence.timezoneId,
+              exitIp: intelligence.ip ?? assignedProxy.exitIp,
+              countryCode: intelligence.countryCode,
+              city: intelligence.city ?? null,
+              latitude: intelligence.latitude ?? null,
+              longitude: intelligence.longitude ?? null,
+              isp: intelligence.isp ?? null,
+              asn: intelligence.asn ?? null,
+              ipType: intelligence.ipType,
+            },
+          }).catch(() => undefined);
+        }
         Context.current().heartbeat({ stage: 'restoring_profile_snapshot' });
         await this.snapshots.restore(requestedSession.profile);
         Context.current().heartbeat({ stage: 'opening_login_browser' });
         managed = await this.runtime.openProfile({
           profileId: requestedSession.profileId,
           ownerId: requestedSession.id,
-          proxy: await toRuntimeProxy(assignedProxy, this.secrets),
+          proxy: runtimeProxy,
           // The web view is rendered from the remote CDP screencast, so a
           // server does not need a real desktop/X server for manual login.
           // Keep development headed for local debugging, while production

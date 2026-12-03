@@ -1,6 +1,14 @@
 import { Injectable } from '@nestjs/common';
 import type { ProxyCheckResult, ProxyCheckWorkflowInput } from '@socio/contracts';
-import { resolveProxyLocale, type RuntimeProxy } from '@socio/browser-runtime';
+import {
+  buildProxyLaunchArgs,
+  buildProxyWarnings,
+  checkProxyDnsLeak,
+  createProxyRelay,
+  resolveProxyIntelligence,
+  type ActiveProxyRelay,
+  type RuntimeProxy,
+} from '@socio/browser-runtime';
 import { chromium } from 'playwright';
 import { PrismaService } from '../database/prisma.service';
 import { SecretsService } from '../secrets/secrets.service';
@@ -25,44 +33,58 @@ export class ProxyCheckActivities {
     const credentials = proxy.credentialsRef
       ? await this.secrets.proxyCredentials(proxy.credentialsRef)
       : undefined;
-    if (proxy.protocol === 'SOCKS5' && credentials) {
-      return {
-        ok: false,
-        check: 'playwright_navigation',
-        error: 'Chromium/Playwright không hỗ trợ username và password cho proxy SOCKS5',
-      };
-    }
+    const runtimeProxy: RuntimeProxy = {
+      server: `${proxy.protocol.toLowerCase()}://${proxy.host}:${proxy.port.toString()}`,
+      username: credentials?.username,
+      password: credentials?.password,
+    };
 
     const startedAt = Date.now();
     let browser;
+    let relay: ActiveProxyRelay | undefined;
     try {
+      relay = await createProxyRelay(runtimeProxy);
+      const effectiveProxy = relay?.proxy ?? runtimeProxy;
       browser = await chromium.launch({
         headless: true,
         chromiumSandbox: true,
-        proxy: {
-          server: `${proxy.protocol.toLowerCase()}://${proxy.host}:${proxy.port.toString()}`,
-          username: credentials?.username,
-          password: credentials?.password,
-        },
+        args: buildProxyLaunchArgs(effectiveProxy),
+        proxy: effectiveProxy,
       });
       const page = await browser.newPage();
       await page.goto('https://www.facebook.com/robots.txt', {
         waitUntil: 'load',
         timeout: 25_000,
       });
-      const runtimeProxy: RuntimeProxy = {
-        server: `${proxy.protocol.toLowerCase()}://${proxy.host}:${proxy.port.toString()}`,
-        username: credentials?.username,
-        password: credentials?.password,
-      };
-      const environment = await resolveProxyLocale(runtimeProxy);
+      const intelligence = await resolveProxyIntelligence(runtimeProxy);
+      const dnsCheck = await checkProxyDnsLeak(page, {
+        countryCode: intelligence.countryCode,
+        country: intelligence.country,
+      });
+      const warnings = buildProxyWarnings({
+        ipType: intelligence.ipType,
+        dnsLeak: dnsCheck?.dnsLeak,
+        dnsCountryCode: dnsCheck?.dnsCountryCode,
+        countryCode: intelligence.countryCode,
+      });
       return {
         ok: true,
         check: 'playwright_navigation',
         latencyMs: Date.now() - startedAt,
-        locale: environment.locale,
-        languages: environment.languages,
-        timezoneId: environment.timezoneId,
+        locale: intelligence.locale,
+        languages: intelligence.languages,
+        timezoneId: intelligence.timezoneId,
+        exitIp: intelligence.ip,
+        countryCode: intelligence.countryCode,
+        city: intelligence.city,
+        latitude: intelligence.latitude,
+        longitude: intelligence.longitude,
+        isp: intelligence.isp,
+        asn: intelligence.asn,
+        ipType: intelligence.ipType,
+        dnsCountryCode: dnsCheck?.dnsCountryCode,
+        dnsLeak: dnsCheck?.dnsLeak,
+        ...(warnings.length > 0 ? { warnings } : {}),
       };
     } catch (error) {
       return {
@@ -72,6 +94,7 @@ export class ProxyCheckActivities {
       };
     } finally {
       await browser?.close();
+      await relay?.close().catch(() => undefined);
     }
   }
 }

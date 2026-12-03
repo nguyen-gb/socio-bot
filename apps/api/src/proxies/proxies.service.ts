@@ -124,7 +124,24 @@ export class ProxiesService {
             ? { credentialsRef }
             : {}),
           ...(connectionChanged
-            ? { status: 'CREATED', latencyMs: null, lastCheckedAt: null, locale: null, languages: [], timezoneId: null }
+            ? {
+                status: 'CREATED',
+                latencyMs: null,
+                lastCheckedAt: null,
+                locale: null,
+                languages: [],
+                timezoneId: null,
+                exitIp: null,
+                countryCode: null,
+                city: null,
+                latitude: null,
+                longitude: null,
+                isp: null,
+                asn: null,
+                ipType: null,
+                dnsCountryCode: null,
+                dnsLeak: null,
+              }
             : {}),
         },
       });
@@ -183,13 +200,40 @@ export class ProxiesService {
       await this.prisma.proxy.update({
         where: { id: proxy.id },
         data: {
-          status: 'HEALTHY', latencyMs, lastCheckedAt: new Date(),
-          locale: result.locale, languages: result.languages, timezoneId: result.timezoneId,
+          status: 'HEALTHY',
+          latencyMs,
+          lastCheckedAt: new Date(),
+          locale: result.locale,
+          languages: result.languages,
+          timezoneId: result.timezoneId,
+          exitIp: result.exitIp ?? null,
+          countryCode: result.countryCode ?? null,
+          city: result.city ?? null,
+          latitude: result.latitude ?? null,
+          longitude: result.longitude ?? null,
+          isp: result.isp ?? null,
+          asn: result.asn ?? null,
+          ipType: result.ipType ?? null,
+          dnsCountryCode: result.dnsCountryCode ?? null,
+          dnsLeak: result.dnsLeak ?? null,
         },
       });
       return {
-        ok: true, check: result.check, latencyMs,
-        locale: result.locale, languages: result.languages, timezoneId: result.timezoneId,
+        ok: true,
+        check: result.check,
+        latencyMs,
+        locale: result.locale,
+        languages: result.languages,
+        timezoneId: result.timezoneId,
+        exitIp: result.exitIp,
+        countryCode: result.countryCode,
+        city: result.city,
+        isp: result.isp,
+        asn: result.asn,
+        ipType: result.ipType,
+        dnsCountryCode: result.dnsCountryCode,
+        dnsLeak: result.dnsLeak,
+        ...(result.warnings?.length ? { warnings: result.warnings } : {}),
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -202,6 +246,16 @@ export class ProxiesService {
           locale: null,
           languages: [],
           timezoneId: null,
+          exitIp: null,
+          countryCode: null,
+          city: null,
+          latitude: null,
+          longitude: null,
+          isp: null,
+          asn: null,
+          ipType: null,
+          dnsCountryCode: null,
+          dnsLeak: null,
         },
       });
       return { ok: false, check: 'playwright_navigation', error: proxyErrorMessage(message) };

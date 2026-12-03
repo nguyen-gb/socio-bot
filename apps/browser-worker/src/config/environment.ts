@@ -122,7 +122,7 @@ export function loadEnvironment(): WorkerEnvironment {
     browserViewport: browserViewport(process.env.BROWSER_VIEWPORT),
     browserFingerprintEmulation: booleanValue(
       process.env.BROWSER_FINGERPRINT_EMULATION,
-      true,
+      false,
     ),
     captureStepScreenshots: booleanValue(process.env.CAPTURE_STEP_SCREENSHOTS, false),
     anticaptchaApiKey: optionalString(process.env.ANTICAPTCHA_API_KEY),

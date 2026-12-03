@@ -65,28 +65,23 @@ export class RemoteBrowser {
     }
     this.activeId = id;
     this.emit({ type: 'tabChanging', activeTabId: id });
-    // Headed sessions are opened in a maximized native Chrome window. Forcing
-    // a 1280x720 Playwright viewport inside that larger window leaves a white
-    // strip on the right of the real browser surface. Keep the native viewport
-    // for headed sessions; retain the fixed logical viewport for headless
-    // sessions used by the remote canvas.
+    // Never overwrite the browser's configured or native viewport with 1280x720:
+    // doing so contradicts desktop/native window dimensions while screencast
+    // already scales frames to maxWidth: 1280, maxHeight: 720.
     const configuredViewport = typeof page.viewportSize === 'function'
       ? page.viewportSize()
-      : { width: 1280, height: 720 };
+      : null;
     if (configuredViewport) {
-      await page.setViewportSize({ width: 1280, height: 720 });
-      this.inputViewport = { width: 1280, height: 720 };
-    } else {
-      await this.refreshInputViewport(page, true);
+      this.inputViewport = { width: configuredViewport.width, height: configuredViewport.height };
     }
     await page.bringToFront();
-    await this.refreshInputViewport(page, true);
     const cdp = await this.context.newCDPSession(page); this.cdp = cdp;
+    await this.refreshInputViewport(page, true);
     cdp.on('Page.screencastFrame', event => {
       void cdp.send('Page.screencastFrameAck', { sessionId: event.sessionId }).catch(() => undefined);
       // A headed Chrome window can finish maximizing after the session starts,
       // and users can resize it later. Keep input coordinates tied to the live
-      // CSS viewport instead of the one-time startup measurement.
+      // CSS viewport via CDP without running page.evaluate inside the document.
       void this.refreshInputViewport(page);
       if (!this.disposed && this.cdp === cdp) this.emit({
         type: 'frame',
@@ -102,12 +97,31 @@ export class RemoteBrowser {
     await this.state(true);
   }
   private async refreshInputViewport(page: Page, force = false): Promise<void> {
-    if (!force && (Date.now() - this.viewportCheckedAt < 250 || this.viewportRefresh)) return;
+    if (!force && (Date.now() - this.viewportCheckedAt < 1000 || this.viewportRefresh)) return;
     this.viewportCheckedAt = Date.now();
-    const refresh = page.evaluate(() => ({
-      width: Math.max(1, Math.round(window.innerWidth)),
-      height: Math.max(1, Math.round(window.innerHeight)),
-    })).then(viewport => { this.inputViewport = viewport; }).catch(() => undefined);
+    const refresh = (async () => {
+      const metrics = await this.cdp?.send('Page.getLayoutMetrics').catch(() => undefined) as
+        | { cssLayoutViewport?: { clientWidth?: number; clientHeight?: number }; layoutViewport?: { clientWidth?: number; clientHeight?: number } }
+        | undefined;
+      const layout = metrics?.cssLayoutViewport ?? metrics?.layoutViewport;
+      if (layout?.clientWidth && layout?.clientHeight) {
+        this.inputViewport = {
+          width: Math.max(1, Math.round(layout.clientWidth)),
+          height: Math.max(1, Math.round(layout.clientHeight)),
+        };
+        return;
+      }
+      const fixedViewport = typeof page.viewportSize === 'function' ? page.viewportSize() : null;
+      if (fixedViewport) {
+        this.inputViewport = { width: fixedViewport.width, height: fixedViewport.height };
+        return;
+      }
+      const evaluated = await page.evaluate(() => ({
+        width: Math.max(1, Math.round(window.innerWidth)),
+        height: Math.max(1, Math.round(window.innerHeight)),
+      })).catch(() => undefined);
+      if (evaluated) this.inputViewport = evaluated;
+    })();
     const tracked = refresh.finally(() => {
       if (this.viewportRefresh === tracked) this.viewportRefresh = undefined;
     });

@@ -73,6 +73,7 @@ export interface FingerprintEmulationConfig {
 export interface FingerprintEmulationOverrides {
   mode?: 'auto' | 'native' | 'custom';
   localeMode?: 'auto' | 'configured' | 'native';
+  authoritativeLocale?: boolean;
   locale?: string;
   languages?: string[];
   timezoneId?: string;
@@ -181,9 +182,18 @@ function localeEnvironment(locale: string, seed: string, preferredTimezone?: str
   const preset = LOCALE_PRESETS.find((item) => item.locale === canonical);
   const fallbackLanguages = languageBundle(canonical);
   const languages = [...(preset?.languages ?? fallbackLanguages)];
-  const timezones = preset?.timezones ?? (preferredTimezone ? [preferredTimezone] : ['UTC']);
-  const timezoneId = preferredTimezone && timezones.includes(preferredTimezone)
-    ? preferredTimezone
+  let validPreferredTimezone: string | undefined;
+  if (preferredTimezone) {
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone: preferredTimezone });
+      validPreferredTimezone = preferredTimezone;
+    } catch {
+      validPreferredTimezone = undefined;
+    }
+  }
+  const timezones = preset?.timezones ?? (validPreferredTimezone ? [validPreferredTimezone] : ['UTC']);
+  const timezoneId = validPreferredTimezone && (timezones.includes(validPreferredTimezone) || !preset)
+    ? validPreferredTimezone
     : pick(timezones, digest(seed, `timezone:${canonical}`));
   return { locale: canonical, languages, timezones, timezoneId };
 }
@@ -222,12 +232,23 @@ function createConfig(
   ];
   if (canvasNoise.every((value) => value === 0)) canvasNoise[2] = 1;
   const locale = canonicalLocale(overrides?.locale ?? defaults.locale ?? new Intl.DateTimeFormat().resolvedOptions().locale ?? 'en-US');
-  const localeDetails = localeEnvironment(locale, seed, overrides?.mode === 'auto' ? undefined : defaults.timezoneId);
-  const timezoneId = overrides?.mode === 'auto'
-    ? localeDetails.timezoneId
-    : defaults.timezoneId && localeDetails.timezones.includes(defaults.timezoneId)
-      ? defaults.timezoneId
-      : localeDetails.timezoneId;
+  const authoritative = overrides?.authoritativeLocale === true && Boolean(overrides.timezoneId);
+  const preferredTimezone = authoritative
+    ? overrides?.timezoneId
+    : overrides?.mode === 'auto'
+      ? undefined
+      : defaults.timezoneId;
+  const localeDetails = localeEnvironment(locale, seed, preferredTimezone);
+  const languages = authoritative && overrides?.languages?.length
+    ? [...overrides.languages]
+    : localeDetails.languages;
+  const timezoneId = authoritative && overrides?.timezoneId
+    ? overrides.timezoneId
+    : overrides?.mode === 'auto'
+      ? localeDetails.timezoneId
+      : defaults.timezoneId && (localeDetails.timezones.includes(defaults.timezoneId) || !LOCALE_PRESETS.some((item) => item.locale === locale))
+        ? defaults.timezoneId
+        : localeDetails.timezoneId;
   const localeMode = overrides?.localeMode === 'native'
     ? 'native'
     : overrides?.localeMode === 'auto'
@@ -241,7 +262,7 @@ function createConfig(
     seed,
     localeMode,
     locale,
-    languages: localeDetails.languages,
+    languages,
     timezoneId,
     viewport: { ...viewport },
     colorScheme,
@@ -333,13 +354,24 @@ function mergeFingerprintConfig(
       localeMode: overrides.localeMode,
     }
     : overrides;
+  const authoritative = overrides.authoritativeLocale === true && Boolean(overrides.timezoneId);
   const locale = canonicalLocale(effectiveOverrides.locale ?? base.locale);
-  const localeDetails = localeEnvironment(locale, base.seed, autoMode ? undefined : effectiveOverrides.timezoneId ?? base.timezoneId);
-  const languages = autoMode
-    ? localeDetails.languages
-    : effectiveOverrides.languages?.length
-      ? localeDetails.languages.filter((language) => effectiveOverrides.languages!.includes(language))
-      : localeDetails.languages;
+  const localeDetails = localeEnvironment(
+    locale,
+    base.seed,
+    authoritative
+      ? effectiveOverrides.timezoneId
+      : autoMode
+        ? undefined
+        : effectiveOverrides.timezoneId ?? base.timezoneId,
+  );
+  const languages = authoritative && effectiveOverrides.languages?.length
+    ? [...effectiveOverrides.languages]
+    : autoMode
+      ? localeDetails.languages
+      : effectiveOverrides.languages?.length
+        ? localeDetails.languages.filter((language) => effectiveOverrides.languages!.includes(language))
+        : localeDetails.languages;
   const localeMode = effectiveOverrides.localeMode === 'auto'
     ? 'configured'
     : effectiveOverrides.localeMode ?? base.localeMode ?? 'configured';
@@ -352,7 +384,11 @@ function mergeFingerprintConfig(
     mode,
     locale,
     languages: languages.length ? languages : localeDetails.languages,
-    timezoneId: autoMode ? localeDetails.timezoneId : effectiveOverrides.timezoneId ?? base.timezoneId,
+    timezoneId: authoritative && effectiveOverrides.timezoneId
+      ? effectiveOverrides.timezoneId
+      : autoMode
+        ? localeDetails.timezoneId
+        : effectiveOverrides.timezoneId ?? base.timezoneId,
     localeMode,
     features: autoMode
       ? { ...AUTO_FEATURES }

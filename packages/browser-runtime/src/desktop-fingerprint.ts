@@ -100,6 +100,18 @@ export function prepareDesktopFingerprint(config: FingerprintEmulationConfig): F
   navigator.language = config.locale;
   navigator.languages = [...config.languages];
   navigator.maxTouchPoints = 0;
+  // Chromium's navigator.deviceMemory spec caps reported RAM at 8 GiB. Older
+  // dataset entries with 16/32 are immediately flagged as impossible values.
+  if (navigator.deviceMemory != null) {
+    const validTiers = [0.25, 0.5, 1, 2, 4, 8];
+    const clamped = Math.min(8, navigator.deviceMemory);
+    navigator.deviceMemory = validTiers.reduce((prev, curr) => (
+      Math.abs(curr - clamped) < Math.abs(prev - clamped) ? curr : prev
+    ), validTiers[0]!);
+  }
+  // Real desktop Chrome reports 24-bit colorDepth/pixelDepth rather than 32.
+  screen.colorDepth = 24;
+  screen.pixelDepth = 24;
   // Recorded screen samples sometimes include transient document heights.
   // Make layout, CSS media queries and JS dimensions describe the same viewport.
   const viewport = {

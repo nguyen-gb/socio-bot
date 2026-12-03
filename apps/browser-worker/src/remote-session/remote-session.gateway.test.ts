@@ -201,6 +201,46 @@ test('remote session relay moves commands and frames across worker gateways', as
   }
 });
 
+test('RemoteBrowser preserves the configured viewport and reads layout metrics via CDP', async () => {
+  const emitted: Array<{ type: string; [key: string]: unknown }> = [];
+  const handlers = new Map<string, (event: never) => void>();
+  let setViewportCalled = false;
+  let evaluateCalled = false;
+  const cdp = {
+    on(event: string, handler: (event: never) => void) { handlers.set(event, handler); },
+    async send(method: string) {
+      if (method === 'Page.getLayoutMetrics') return { cssLayoutViewport: { clientWidth: 1536, clientHeight: 864 } };
+      if (method === 'Page.getNavigationHistory') return { currentIndex: 0, entries: [] };
+      return {};
+    },
+    async detach() {},
+  };
+  const page = {
+    context: () => ({ newCDPSession: async () => cdp, pages: () => [page], on: () => {}, off: () => {} }),
+    on: () => {},
+    off: () => {},
+    url: () => 'https://example.test/',
+    title: async () => 'Example',
+    isClosed: () => false,
+    viewportSize: () => ({ width: 1536, height: 864 }),
+    setViewportSize: async () => { setViewportCalled = true; },
+    bringToFront: async () => {},
+    evaluate: async () => { evaluateCalled = true; return { width: 1280, height: 720 }; },
+  };
+  const browser = new RemoteBrowser(page as never, (msg) => emitted.push(msg), async () => {});
+  await browser.start(page as never);
+  try {
+    handlers.get('Page.screencastFrame')?.({ sessionId: 1, data: 'abc' } as never);
+    const frame = emitted.find((msg) => msg.type === 'frame');
+    assert.equal(setViewportCalled, false);
+    assert.equal(evaluateCalled, false);
+    assert.equal(frame?.inputWidth, 1536);
+    assert.equal(frame?.inputHeight, 864);
+  } finally {
+    await browser.dispose();
+  }
+});
+
 function relayConfig(port: number) {
   return {
     get(key: string) {

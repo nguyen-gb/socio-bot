@@ -49,6 +49,8 @@ test('browser mode follows the environment default and accepts an explicit overr
     delete process.env.BROWSER_COLOR_SCHEME;
 
     delete process.env.BROWSER_FINGERPRINT_EMULATION;
+    assert.equal(loadEnvironment().browserFingerprintEmulation, false);
+    process.env.BROWSER_FINGERPRINT_EMULATION = 'true';
     assert.equal(loadEnvironment().browserFingerprintEmulation, true);
     process.env.BROWSER_FINGERPRINT_EMULATION = 'false';
     assert.equal(loadEnvironment().browserFingerprintEmulation, false);

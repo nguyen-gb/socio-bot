@@ -4,9 +4,14 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { BrowserRuntime } from './browser-runtime';
+import {
+  buildProxyLaunchArgs,
+  BrowserRuntime,
+  prepareProxyProfilePreferences,
+} from './browser-runtime';
 import { LocalObjectStorage, ProfileSnapshotStore } from '@socio/object-storage';
 import { BrowserProcessRegistry } from './browser-process';
+import { prepareDesktopFingerprint } from './desktop-fingerprint';
 import { fingerprintLaunchOptions, loadFingerprintEmulation } from './fingerprint-emulation';
 import { localeForCountry, parseIpLocationResponse, resolveBrowserLocale } from './ip-locale';
 
@@ -861,6 +866,107 @@ test('corrupted encrypted cookie state fails closed and releases the browser slo
     await Promise.all([recovered.close(), recovered.close()]);
   } finally {
     await runtime.closeAll();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('authoritative proxy timezone is preserved verbatim across preset and non-preset locales', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'socio-auth-tz-'));
+  try {
+    const singaporeDir = join(root, 'sg');
+    const phoenixDir = join(root, 'phx');
+    const losAngelesDir = join(root, 'la');
+    await Promise.all([
+      mkdir(singaporeDir, { recursive: true }),
+      mkdir(phoenixDir, { recursive: true }),
+      mkdir(losAngelesDir, { recursive: true }),
+    ]);
+
+    const sg = await loadFingerprintEmulation(singaporeDir, {}, {
+      mode: 'auto',
+      authoritativeLocale: true,
+      localeMode: 'configured',
+      locale: 'en-SG',
+      languages: ['en-SG', 'en'],
+      timezoneId: 'Asia/Singapore',
+    });
+    assert.equal(sg.timezoneId, 'Asia/Singapore');
+    assert.equal(sg.locale, 'en-SG');
+
+    const phx = await loadFingerprintEmulation(phoenixDir, {}, {
+      mode: 'auto',
+      authoritativeLocale: true,
+      localeMode: 'configured',
+      locale: 'en-US',
+      languages: ['en-US', 'en'],
+      timezoneId: 'America/Phoenix',
+    });
+    assert.equal(phx.timezoneId, 'America/Phoenix');
+
+    const la = await loadFingerprintEmulation(losAngelesDir, {}, {
+      mode: 'auto',
+      authoritativeLocale: true,
+      localeMode: 'configured',
+      locale: 'en-US',
+      languages: ['en-US', 'en'],
+      timezoneId: 'America/Los_Angeles',
+    });
+    assert.equal(la.timezoneId, 'America/Los_Angeles');
+
+    // Reopening with an updated proxy timezone updates the stored timezone immediately.
+    const updated = await loadFingerprintEmulation(losAngelesDir, {}, {
+      mode: 'auto',
+      authoritativeLocale: true,
+      localeMode: 'configured',
+      locale: 'nl-NL',
+      languages: ['nl-NL', 'nl'],
+      timezoneId: 'Europe/Amsterdam',
+    });
+    assert.equal(updated.locale, 'nl-NL');
+    assert.equal(updated.timezoneId, 'Europe/Amsterdam');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('prepareDesktopFingerprint clamps deviceMemory <= 8 and sets colorDepth to 24', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'socio-hw-clamp-'));
+  try {
+    const base = await loadFingerprintEmulation(root, { locale: 'en-US', timezoneId: 'America/New_York' }, { mode: 'auto' });
+    base.desktop!.bundle.fingerprint.navigator.deviceMemory = 32;
+    base.desktop!.bundle.fingerprint.screen.colorDepth = 32;
+    base.desktop!.bundle.fingerprint.screen.pixelDepth = 32;
+    const sanitized = prepareDesktopFingerprint(base);
+    assert.equal(sanitized.desktop!.bundle.fingerprint.navigator.deviceMemory, 8);
+    assert.equal(sanitized.desktop!.bundle.fingerprint.screen.colorDepth, 24);
+    assert.equal(sanitized.desktop!.bundle.fingerprint.screen.pixelDepth, 24);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('buildProxyLaunchArgs and prepareProxyProfilePreferences harden WebRTC and DNS', async () => {
+  assert.deepEqual(buildProxyLaunchArgs(undefined), []);
+  assert.deepEqual(buildProxyLaunchArgs({ server: 'http://203.0.113.10:8080' }), [
+    '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+    '--enforce-webrtc-ip-permission-check',
+    '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 203.0.113.10',
+    '--disable-dns-prefetching',
+  ]);
+
+  const root = await mkdtemp(join(tmpdir(), 'socio-proxy-prefs-'));
+  try {
+    const defaultDir = join(root, 'Default');
+    await mkdir(defaultDir, { recursive: true });
+    await writeFile(join(defaultDir, 'Preferences'), JSON.stringify({ existing_key: 'keep-me', net: { custom: true } }));
+    await prepareProxyProfilePreferences(root, true);
+    const saved = JSON.parse(await readFile(join(defaultDir, 'Preferences'), 'utf8'));
+    assert.equal(saved.existing_key, 'keep-me');
+    assert.equal(saved.net.custom, true);
+    assert.equal(saved.net.network_prediction_options, 2);
+    assert.equal(saved.dns_over_https.mode, 'off');
+    assert.equal(saved.webrtc.ip_handling_policy, 'disable_non_proxied_udp');
+  } finally {
     await rm(root, { recursive: true, force: true });
   }
 });

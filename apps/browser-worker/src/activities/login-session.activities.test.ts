@@ -6,7 +6,7 @@ import test from 'node:test';
 import { BrowserRuntime } from '@socio/browser-runtime';
 import { Context } from '@temporalio/activity';
 import { LoginSessionActivities, parseCookieInput } from './login-session.activities';
-import { initializePlatformSession, isPlatformAuthenticated, isPlatformChallenged, platformHomeUrl, profileFingerprintSettings, proxyLocaleEnvironment, repairHostOnlyPlatformCookies } from './platform-login';
+import { initializePlatformSession, isPlatformAuthenticated, isPlatformChallenged, platformHomeUrl, profileFingerprintSettings, proxyLocaleEnvironment, refreshProxyLocaleEnvironment, repairHostOnlyPlatformCookies } from './platform-login';
 
 test('proxy locale uses only a complete environment saved by a successful check', () => {
   assert.deepEqual(proxyLocaleEnvironment({
@@ -805,4 +805,53 @@ test('real Chromium shares parsed Facebook cookies and repaired legacy host-only
     await runtime.closeAll();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('proxyLocaleEnvironment preserves coordinates and refreshProxyLocaleEnvironment falls back cleanly', async () => {
+  assert.deepEqual(proxyLocaleEnvironment({
+    status: 'HEALTHY',
+    locale: 'en-US',
+    languages: ['en-US', 'en'],
+    timezoneId: 'America/Los_Angeles',
+    latitude: 34.0522,
+    longitude: -118.2437,
+  }), {
+    locale: 'en-US',
+    languages: ['en-US', 'en'],
+    timezoneId: 'America/Los_Angeles',
+    source: 'proxy-ip',
+    latitude: 34.0522,
+    longitude: -118.2437,
+  });
+
+  const saved = {
+    locale: 'en-US',
+    languages: ['en-US', 'en'],
+    timezoneId: 'America/New_York',
+    source: 'proxy-ip' as const,
+  };
+  const refreshed = await refreshProxyLocaleEnvironment(
+    { server: 'http://proxy.example:8080' },
+    saved,
+    async () => ({
+      ip: '1.2.3.4',
+      countryCode: 'US',
+      timezoneId: 'America/Los_Angeles',
+      latitude: 34.0522,
+      longitude: -118.2437,
+      ipType: 'RESIDENTIAL',
+      locale: 'en-US',
+      languages: ['en-US', 'en'],
+    }),
+  );
+  assert.equal(refreshed.environment?.timezoneId, 'America/Los_Angeles');
+  assert.equal(refreshed.environment?.latitude, 34.0522);
+  assert.equal(refreshed.intelligence?.ipType, 'RESIDENTIAL');
+
+  const fallback = await refreshProxyLocaleEnvironment(
+    { server: 'http://proxy.example:8080' },
+    saved,
+    async () => { throw new Error('lookup down'); },
+  );
+  assert.deepEqual(fallback, { environment: saved });
 });

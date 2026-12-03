@@ -102,6 +102,14 @@ interface ProxyItem {
   locale?: string;
   languages?: string[];
   timezoneId?: string;
+  exitIp?: string;
+  countryCode?: string;
+  city?: string;
+  isp?: string;
+  asn?: string;
+  ipType?: string;
+  dnsCountryCode?: string;
+  dnsLeak?: boolean;
   hasAuthentication?: boolean;
   accountBindings?: Array<{
     account: Pick<Account, 'id' | 'username' | 'platform' | 'status'>;
@@ -248,7 +256,7 @@ function fingerprintPreset(locale: string) {
 function defaultFingerprintForm(locale = 'vi-VN'): FingerprintFormValue {
   const preset = fingerprintPreset(locale);
   return {
-    mode: 'auto',
+    mode: 'native',
     locale,
     languages: [...preset.languages],
     timezoneId: preset.timezones[0] ?? 'UTC',
@@ -760,9 +768,23 @@ export default function DashboardClient() {
     setBusy(`test-${proxy.id}`);
     setError(undefined);
     try {
-      const result = await mutate<{ ok: boolean; error?: string; locale?: string; languages?: string[]; timezoneId?: string }>(`/api/control-action/proxies/${proxy.id}/test`);
+      const result = await mutate<{
+        ok: boolean;
+        error?: string;
+        locale?: string;
+        languages?: string[];
+        timezoneId?: string;
+        exitIp?: string;
+        ipType?: string;
+        dnsLeak?: boolean;
+        warnings?: string[];
+      }>(`/api/control-action/proxies/${proxy.id}/test`);
       if (!result.ok) setError(result.error ?? 'Proxy không thể kết nối tới Facebook');
-      else void message.success(`Proxy đạt kiểm tra · ${result.locale} · ${result.timezoneId}`);
+      else if (result.warnings?.length) {
+        void message.warning(`Proxy kết nối được (${result.locale} · ${result.timezoneId}) nhưng có cảnh báo: ${result.warnings.join(' ')}`);
+      } else {
+        void message.success(`Proxy đạt kiểm tra · ${result.locale} · ${result.timezoneId}${result.ipType ? ` · ${result.ipType}` : ''}`);
+      }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught));
     } finally {
@@ -1022,7 +1044,24 @@ export default function DashboardClient() {
               { title: 'Xác thực', width: 105, render: (_: unknown, item: ProxyItem) => item.hasAuthentication ? <Tag>Có xác thực</Tag> : <span className="muted">Không</span> },
               { title: 'Trạng thái', width: 125, dataIndex: 'status', render: (value: string) => <StatusTag value={value} labels={{ HEALTHY: 'Kết nối được', UNHEALTHY: 'Không kết nối', UNKNOWN: 'Chưa kiểm tra' }} /> },
               { title: 'Chất lượng', width: 105, render: (_: unknown, item: ProxyItem) => <span className={item.latencyMs != null && item.latencyMs >= 1500 ? 'proxy-latency proxy-latency-warning' : 'proxy-latency'}>{formatProxyLatency(item.latencyMs)}</span> },
-              { title: 'Môi trường', width: 190, render: (_: unknown, item: ProxyItem) => proxyReady(item) ? <span>{item.locale} · {item.timezoneId}</span> : <span className="muted">Chưa xác định</span> },
+              {
+                title: 'Môi trường',
+                width: 240,
+                render: (_: unknown, item: ProxyItem) => proxyReady(item) ? (
+                  <div>
+                    <div>{item.locale} · {item.timezoneId}</div>
+                    <Space wrap size={[4, 4]} style={{ marginTop: 4 }}>
+                      {item.ipType === 'RESIDENTIAL' ? <Tag color="green">Residential</Tag> : null}
+                      {item.ipType === 'MOBILE' ? <Tag color="cyan">Mobile</Tag> : null}
+                      {item.ipType === 'DATACENTER' ? <Tag color="orange">Datacenter</Tag> : null}
+                      {item.dnsLeak === true ? <Tag color="red">DNS leak</Tag> : null}
+                    </Space>
+                    {item.exitIp || item.isp ? (
+                      <div><small className="muted">{[item.exitIp, item.isp].filter(Boolean).join(' · ')}</small></div>
+                    ) : null}
+                  </div>
+                ) : <span className="muted">Chưa xác định</span>,
+              },
               {
                 title: 'Profile đang dùng',
                 width: 200,
@@ -1256,7 +1295,8 @@ export default function DashboardClient() {
             <Col xs={24} sm={12}>
               <Form.Item
                 name={['fingerprint', 'mode']}
-                label="Desktop bundle"
+                label="Desktop bundle (JS)"
+                extra="Khuyến nghị tắt để dùng Native Chrome sạch (tránh cảnh báo giả lập trên scanbrowser.net). Chỉ bật khi worker đặt BROWSER_FINGERPRINT_EMULATION=true."
                 getValueProps={(value: FingerprintFormValue['mode'] | undefined) => ({ checked: value !== 'native' })}
                 getValueFromEvent={(checked: boolean) => (checked ? 'auto' : 'native')}
               >

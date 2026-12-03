@@ -1,5 +1,5 @@
-import { mkdir, readdir, rm } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { chromium } from 'patchright';
 import type { BrowserContext, Page } from 'playwright';
 import type { PlatformSession } from '@socio/platform-core';
@@ -14,6 +14,7 @@ import {
   loadFingerprintEmulation,
 } from './fingerprint-emulation';
 import type { BrowserLocaleEnvironment } from './ip-locale';
+import { createProxyRelay, type ActiveProxyRelay } from './local-proxy-relay';
 
 const DEFAULT_EXECUTION_TIMEOUT_MS = 15 * 60_000;
 
@@ -92,6 +93,7 @@ interface ActiveSession {
   persistenceAbort: AbortController;
   sessionState: ProfileSessionStateOptions;
   processWatchdog?: ReturnType<typeof setInterval>;
+  relay?: ActiveProxyRelay;
 }
 
 export class BrowserRuntime {
@@ -141,14 +143,19 @@ export class BrowserRuntime {
     let context: BrowserContext | undefined;
     let record: BrowserProcessRecord | undefined;
     let sessionLocale: BrowserLocaleEnvironment | undefined;
+    let relay: ActiveProxyRelay | undefined;
     try {
       await mkdir(profilePath, { recursive: true });
       record = await this.processes.begin(options.profileId, options.ownerId);
+      relay = await createProxyRelay(options.proxy);
+      const effectiveProxy = relay?.proxy;
+      await prepareProxyProfilePreferences(profilePath, Boolean(effectiveProxy));
       const localeEnvironment = options.localeEnvironment;
       sessionLocale = localeEnvironment;
       const effectiveFingerprint = localeEnvironment
         ? {
           ...(options.fingerprint ?? { mode: 'auto' as const }),
+          authoritativeLocale: true,
           localeMode: 'configured' as const,
           locale: localeEnvironment.locale,
           languages: localeEnvironment.languages,
@@ -169,11 +176,15 @@ export class BrowserRuntime {
       const headless = options.headless ?? true;
       const launchArgs = [
         `--socio-session-token=${record.token}`,
+        ...buildProxyLaunchArgs(effectiveProxy),
         // With viewport:null, this gives headed local runs the same initial
         // window behavior as a manually opened Chrome window. It is not
         // used in headless/container runs.
         ...(!headless ? ['--start-maximized'] : []),
       ];
+      const geolocation = localeEnvironment?.latitude != null && localeEnvironment?.longitude != null
+        ? { latitude: localeEnvironment.latitude, longitude: localeEnvironment.longitude }
+        : undefined;
       context = await chromium.launchPersistentContext(profilePath, {
         args: launchArgs,
         timeout: 45_000,
@@ -193,6 +204,7 @@ export class BrowserRuntime {
         // matching a normal Chrome launch instead of emulating a fixed theme.
         locale: localeEnvironment?.locale ?? options.locale,
         timezoneId: localeEnvironment?.timezoneId ?? options.timezoneId,
+        ...(geolocation ? { geolocation } : {}),
         colorScheme: options.colorScheme,
         bypassCSP: fingerprint?.mode === 'custom',
         ...(fingerprint ? fingerprintLaunchOptions(fingerprint) : {}),
@@ -200,7 +212,7 @@ export class BrowserRuntime {
         // forcing a privacy header makes the anonymous search profile less
         // like an ordinary user-created Chrome profile without reliably
         // preventing tracking.
-        proxy: options.proxy,
+        proxy: effectiveProxy,
         recordHar: options.recordHarPath
           ? { path: options.recordHarPath, content: 'omit', mode: 'minimal' }
           : undefined,
@@ -224,6 +236,7 @@ export class BrowserRuntime {
       try {
         if (record) await this.processes.terminate(record);
       } finally {
+        await relay?.close().catch(() => undefined);
         lease.release();
         if (options.ephemeral) await this.removeEphemeralProfile(profilePath);
       }
@@ -249,6 +262,7 @@ export class BrowserRuntime {
         stateOrigins: options.sessionStateOrigins,
         persistSessionStorage: options.persistSessionStorage,
       },
+      relay,
     };
     this.sessions.set(options.profileId, active);
     active.processWatchdog = setInterval(() => {
@@ -400,6 +414,9 @@ export class BrowserRuntime {
     if (!active || active !== expected) return;
     if (active.processWatchdog) clearInterval(active.processWatchdog);
     this.sessions.delete(profileId);
+    if (active.relay) {
+      void active.relay.close().catch(() => undefined);
+    }
     active.lease.release();
   }
 
@@ -441,5 +458,62 @@ async function isSidecarOnlyProfile(profilePath: string): Promise<boolean> {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
     throw error;
+  }
+}
+
+export function buildProxyLaunchArgs(proxy?: RuntimeProxy): string[] {
+  if (!proxy) return [];
+  let host: string;
+  try {
+    host = new URL(proxy.server).hostname.replace(/^\[|\]$/g, '');
+  } catch {
+    return [
+      '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+      '--enforce-webrtc-ip-permission-check',
+      '--disable-dns-prefetching',
+    ];
+  }
+  return [
+    '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+    '--enforce-webrtc-ip-permission-check',
+    `--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE ${host}`,
+    '--disable-dns-prefetching',
+  ];
+}
+
+function asPlainObject(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+export async function prepareProxyProfilePreferences(profilePath: string, hasProxy: boolean): Promise<void> {
+  if (!hasProxy) return;
+  const defaultDir = join(profilePath, 'Default');
+  const preferencesPath = join(defaultDir, 'Preferences');
+  await mkdir(defaultDir, { recursive: true });
+  let existing: Record<string, unknown> = {};
+  try {
+    const raw = await readFile(preferencesPath, 'utf8');
+    if (raw.trim()) {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+      existing = parsed as Record<string, unknown>;
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return;
+  }
+  const updated: Record<string, unknown> = {
+    ...existing,
+    dns_over_https: { ...asPlainObject(existing.dns_over_https), mode: 'off' },
+    net: { ...asPlainObject(existing.net), network_prediction_options: 2 },
+    webrtc: { ...asPlainObject(existing.webrtc), ip_handling_policy: 'disable_non_proxied_udp' },
+  };
+  const temporary = join(defaultDir, `Preferences.${process.pid}.${Date.now()}.tmp`);
+  try {
+    await writeFile(temporary, JSON.stringify(updated), { mode: 0o600 });
+    await rename(temporary, preferencesPath);
+  } finally {
+    await rm(temporary, { force: true }).catch(() => undefined);
   }
 }

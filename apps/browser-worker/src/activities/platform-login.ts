@@ -1,4 +1,12 @@
-import type { BrowserLocaleEnvironment, FingerprintEmulationOverrides, ManagedBrowserSession } from '@socio/browser-runtime';
+import {
+  resolveProxyIntelligence,
+  withDeadline,
+  type BrowserLocaleEnvironment,
+  type FingerprintEmulationOverrides,
+  type ManagedBrowserSession,
+  type ProxyIpIntelligence,
+  type RuntimeProxy,
+} from '@socio/browser-runtime';
 import { clickPlatformReloadButton, gotoPlatformPage, waitForPlatformPageReady } from '@socio/platform-core';
 import type { BrowserContext } from 'playwright';
 import type { ProfileCredentials } from '../secrets/secrets.service';
@@ -80,12 +88,40 @@ export function proxyLocaleEnvironment(value: unknown): BrowserLocaleEnvironment
   Intl.getCanonicalLocales(proxy.locale);
   for (const language of languages) Intl.getCanonicalLocales(language);
   new Intl.DateTimeFormat('en-US', { timeZone: proxy.timezoneId });
+  const latitude = typeof proxy.latitude === 'number' && Number.isFinite(proxy.latitude) ? proxy.latitude : undefined;
+  const longitude = typeof proxy.longitude === 'number' && Number.isFinite(proxy.longitude) ? proxy.longitude : undefined;
   return {
     locale: proxy.locale,
     languages,
     timezoneId: proxy.timezoneId,
     source: 'proxy-ip',
+    ...(latitude !== undefined && longitude !== undefined ? { latitude, longitude } : {}),
   };
+}
+
+export async function refreshProxyLocaleEnvironment(
+  proxy: RuntimeProxy | undefined,
+  fallback: BrowserLocaleEnvironment | undefined,
+  resolve: (proxy: RuntimeProxy) => Promise<ProxyIpIntelligence> = resolveProxyIntelligence,
+): Promise<{ environment: BrowserLocaleEnvironment | undefined; intelligence?: ProxyIpIntelligence }> {
+  if (!proxy) return { environment: fallback };
+  try {
+    const intelligence = await withDeadline(resolve(proxy), 6_000, 'Live proxy geolocation timed out');
+    return {
+      environment: {
+        locale: intelligence.locale,
+        languages: intelligence.languages,
+        timezoneId: intelligence.timezoneId,
+        source: 'proxy-ip',
+        ...(intelligence.latitude !== undefined && intelligence.longitude !== undefined
+          ? { latitude: intelligence.latitude, longitude: intelligence.longitude }
+          : {}),
+      },
+      intelligence,
+    };
+  } catch {
+    return { environment: fallback };
+  }
 }
 
 function languageCode(locale?: string): string {
