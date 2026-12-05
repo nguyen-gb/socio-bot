@@ -461,3 +461,100 @@ test('BrowserRuntime starts external sessions with one clean tab and closes More
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('BrowserRuntime expands narrow external browser windows via CDP and leaves desktop-sized windows untouched', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'socio-ext-window-size-'));
+  try {
+    const runWithBounds = async (windowResponse: {
+      windowId: number;
+      bounds: { width: number; height: number; windowState: string };
+    }) => {
+      const setBoundsCalls: Array<{ windowId: number; bounds: Record<string, unknown> }> = [];
+      let detached = 0;
+
+      const fakePage = {
+        isClosed: () => false,
+        bringToFront: async () => undefined,
+      };
+      const fakeCdp = {
+        send: async (method: string, params?: unknown) => {
+          if (method === 'Browser.getWindowForTarget') {
+            return windowResponse;
+          }
+          if (method === 'Browser.setWindowBounds') {
+            setBoundsCalls.push(params as { windowId: number; bounds: Record<string, unknown> });
+            return {};
+          }
+          return {};
+        },
+        detach: async () => {
+          detached += 1;
+        },
+      };
+      const fakeContext = {
+        pages: () => [fakePage],
+        newPage: async () => fakePage,
+        newCDPSession: async () => fakeCdp,
+        setDefaultTimeout: () => undefined,
+        setDefaultNavigationTimeout: () => undefined,
+        once: () => undefined,
+        close: async () => undefined,
+      };
+      const fakeBrowser = {
+        contexts: () => [fakeContext],
+        newContext: async () => fakeContext,
+        once: () => undefined,
+        close: async () => undefined,
+      };
+      const provider: AntidetectBrowserProvider = {
+        name: 'morelogin',
+        healthCheck: async () => ({ ok: true }),
+        ensureProfile: async () => `ml-env-${windowResponse.windowId}`,
+        startProfile: async ({ externalProfileId }) => ({
+          externalProfileId,
+          cdpEndpoint: `ws://127.0.0.1:4123${windowResponse.windowId}/devtools/browser/1`,
+        }),
+        stopProfile: async () => undefined,
+      };
+      const runtime = new BrowserRuntime(
+        root,
+        2,
+        randomBytes(32),
+        5_000,
+        {
+          externalProviders: { morelogin: provider },
+          cdpConnector: async () => fakeBrowser as never,
+        },
+      );
+      const session = await runtime.openProfile({
+        profileId: `prof_win_${windowResponse.windowId}`,
+        ownerId: 'owner-1',
+        engine: 'morelogin',
+        externalProfileId: `ml-env-${windowResponse.windowId}`,
+      });
+      await session.close();
+      return { setBoundsCalls, detached };
+    };
+
+    const narrow = await runWithBounds({
+      windowId: 7,
+      bounds: { width: 640, height: 700, windowState: 'normal' },
+    });
+    assert.deepEqual(narrow.setBoundsCalls, [
+      {
+        windowId: 7,
+        bounds: { left: 0, top: 0, width: 1366, height: 840, windowState: 'normal' },
+      },
+    ]);
+    assert.equal(narrow.detached, 1);
+
+    const largeMaximized = await runWithBounds({
+      windowId: 8,
+      bounds: { width: 1920, height: 1080, windowState: 'maximized' },
+    });
+    assert.deepEqual(largeMaximized.setBoundsCalls, []);
+    assert.equal(largeMaximized.detached, 1);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

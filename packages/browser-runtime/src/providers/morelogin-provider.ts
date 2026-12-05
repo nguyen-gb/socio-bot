@@ -18,6 +18,7 @@ interface MoreLoginEnvelope<T = unknown> {
 
 const DEFAULT_MORELOGIN_URL = 'http://127.0.0.1:40000';
 const DEFAULT_TIMEOUT_MS = 30_000;
+const DEFAULT_START_TIMEOUT_MS = 90_000;
 
 const MORELOGIN_QUICK_OS_ID: Record<NonNullable<MoreLoginProviderConfig['osType']>, number> = {
   windows: 1,
@@ -127,7 +128,7 @@ export class MoreLoginProvider implements AntidetectBrowserProvider {
       envId: options.externalProfileId,
       isHeadless: Boolean(options.headless),
       closeCheckIPPage: true,
-    });
+    }, Math.max(this.requestTimeoutMs, DEFAULT_START_TIMEOUT_MS));
     if (response.code !== 0) {
       throw new Error(`MoreLogin start profile failed: ${formatMoreLoginError(response)}`);
     }
@@ -297,7 +298,11 @@ export class MoreLoginProvider implements AntidetectBrowserProvider {
     }
   }
 
-  private async request<T>(path: string, body: unknown): Promise<MoreLoginEnvelope<T>> {
+  private async request<T>(
+    path: string,
+    body: unknown,
+    timeoutMs = this.requestTimeoutMs,
+  ): Promise<MoreLoginEnvelope<T>> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
     };
@@ -308,7 +313,7 @@ export class MoreLoginProvider implements AntidetectBrowserProvider {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(this.requestTimeoutMs),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     const text = await response.text();
     let parsed: MoreLoginEnvelope<T>;

@@ -610,6 +610,7 @@ export class BrowserRuntime {
         }
       }
       await page.bringToFront?.().catch(() => undefined);
+      await ensureExternalDesktopWindowSize(context, page);
 
       const contextEvents = context as BrowserContext & {
         on?: (event: string, listener: (candidate: typeof page) => void) => void;
@@ -625,6 +626,7 @@ export class BrowserRuntime {
             if (!currentUrl || !isExternalStartupTabUrl(currentUrl)) return;
             await candidate.close?.().catch(() => undefined);
             await page.bringToFront?.().catch(() => undefined);
+      await ensureExternalDesktopWindowSize(context, page);
           };
           const initialUrl = typeof candidate.url === 'function' ? candidate.url() : '';
           if (initialUrl && isExternalStartupTabUrl(initialUrl)) {
@@ -658,6 +660,7 @@ export class BrowserRuntime {
         }
       }
       await page.bringToFront?.().catch(() => undefined);
+      await ensureExternalDesktopWindowSize(context, page);
     }
 
     return {
@@ -836,6 +839,51 @@ export async function prepareProxyProfilePreferences(profilePath: string, hasPro
     await rename(temporary, preferencesPath);
   } finally {
     await rm(temporary, { force: true }).catch(() => undefined);
+  }
+}
+
+const MIN_EXTERNAL_WINDOW_WIDTH = 1280;
+const MIN_EXTERNAL_WINDOW_HEIGHT = 760;
+const TARGET_EXTERNAL_WINDOW_WIDTH = 1366;
+const TARGET_EXTERNAL_WINDOW_HEIGHT = 840;
+
+async function ensureExternalDesktopWindowSize(context: BrowserContext, page: Page): Promise<void> {
+  if (typeof context.newCDPSession !== 'function') return;
+  let cdp: Awaited<ReturnType<BrowserContext['newCDPSession']>> | undefined;
+  try {
+    cdp = await context.newCDPSession(page);
+    const win = await cdp.send('Browser.getWindowForTarget') as {
+      windowId?: number;
+      bounds?: { width?: number; height?: number; windowState?: string };
+    };
+    if (typeof win?.windowId !== 'number') return;
+
+    const width = win.bounds?.width ?? 0;
+    const height = win.bounds?.height ?? 0;
+    const state = win.bounds?.windowState;
+    if (state !== 'minimized' && width >= MIN_EXTERNAL_WINDOW_WIDTH && height >= MIN_EXTERNAL_WINDOW_HEIGHT) {
+      return;
+    }
+    if (state && state !== 'normal') {
+      await cdp.send('Browser.setWindowBounds', {
+        windowId: win.windowId,
+        bounds: { windowState: 'normal' },
+      });
+    }
+    await cdp.send('Browser.setWindowBounds', {
+      windowId: win.windowId,
+      bounds: {
+        left: 0,
+        top: 0,
+        width: TARGET_EXTERNAL_WINDOW_WIDTH,
+        height: TARGET_EXTERNAL_WINDOW_HEIGHT,
+        windowState: 'normal',
+      },
+    });
+  } catch {
+    // Best-effort: unsupported providers should never fail session startup.
+  } finally {
+    await cdp?.detach?.().catch(() => undefined);
   }
 }
 
