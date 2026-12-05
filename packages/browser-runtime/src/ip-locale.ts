@@ -347,8 +347,9 @@ export async function checkProxyDnsLeak(
   page: Page,
   expected: { countryCode?: string; country?: string },
 ): Promise<ProxyDnsCheckResult | undefined> {
-  const probePage = await page.context().newPage();
+  let probePage: Page | undefined;
   try {
+    probePage = await page.context().newPage();
     const nonce = randomBytes(8).toString('hex');
     await probePage.goto(`http://${nonce}.edns.ip-api.com/json`, {
       waitUntil: 'domcontentloaded',
@@ -360,7 +361,7 @@ export async function checkProxyDnsLeak(
   } catch {
     return undefined;
   } finally {
-    await probePage.close().catch(() => undefined);
+    await probePage?.close().catch(() => undefined);
   }
 }
 

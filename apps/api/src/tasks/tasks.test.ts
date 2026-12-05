@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { ConflictException } from '@nestjs/common';
+import { Prisma } from '@socio/database';
 import { TasksService } from './tasks.service';
 
 test('partial TikTok checkpoints remain resumable and exclude completed inbox targets', () => {
@@ -285,4 +287,57 @@ test('TikTok pause queues safely and resume dispatches a new workflow', async ()
   assert.equal(updateInput.data.pausedAt, null);
   assert.equal(updateInput.data.attemptCount, 0);
   assert.ok(started?.[1].includes('/resume/'));
+});
+
+test('createBatch rejects idempotencyKey collisions that belong to a different TikTok action', async () => {
+  const existingSearchTask = {
+    id: 'existing-search-1',
+    organizationId: 'org',
+    accountId: 'acc-1',
+    action: 'SEARCH_TIKTOK_VIDEOS',
+    approvalStatus: 'NOT_REQUIRED',
+    status: 'QUEUED',
+  };
+  const prisma = {
+    platformAccount: { count: async () => 1 },
+    task: {
+      create: () => ({ mock: true }),
+      findMany: async () => [existingSearchTask],
+    },
+    $transaction: async () => {
+      throw new Prisma.PrismaClientKnownRequestError('Unique constraint', {
+        code: 'P2002',
+        clientVersion: 'test',
+      });
+    },
+  };
+  const service = new TasksService(prisma as never, {} as never);
+
+  await assert.rejects(
+    service.createBatch('org', {
+      idempotencyKey: 'reused-key-1234',
+      tasks: [
+        {
+          action: {
+            platform: 'TIKTOK',
+            accountId: 'acc-1',
+            action: 'COMMENT_TIKTOK_VIDEOS',
+            payload: {
+              name: 'Comment test',
+              videoUrls: ['https://www.tiktok.com/@creator/video/1234567890123456789'],
+              text: 'Xin chào',
+              maxVideos: 1,
+              intervalMinSeconds: 8,
+              intervalMaxSeconds: 12,
+            },
+          },
+          priority: 50,
+          maxAttempts: 1,
+        },
+      ],
+    }),
+    (error: unknown) =>
+      error instanceof ConflictException
+      && /Mã tạo campaign đã được dùng cho campaign khác/.test(error.message),
+  );
 });

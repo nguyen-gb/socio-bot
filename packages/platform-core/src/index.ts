@@ -16,11 +16,83 @@ export interface BrowserPage {
   /** Optional Playwright load-state primitive exposed by real pages. */
   waitForLoadState?(state?: 'domcontentloaded' | 'load' | 'networkidle', options?: { timeout?: number }): Promise<void>;
   waitForTimeout?(milliseconds: number): Promise<void>;
+  reload?(options?: { waitUntil?: 'commit' | 'domcontentloaded' | 'load'; timeout?: number }): Promise<unknown>;
+  context?(): {
+    newCDPSession?(page: never): Promise<{
+      send(method: string, params?: Record<string, unknown>): Promise<unknown>;
+      detach?(): Promise<void>;
+    }>;
+    clearCookies?(options?: { name?: string | RegExp; domain?: string | RegExp; path?: string | RegExp }): Promise<void>;
+  };
   /** Optional document probe used to verify that a committed SPA has completed its load milestone. */
   evaluate?<T, A = unknown>(pageFunction: ((arg?: A) => T) | string, arg?: A): Promise<T>;
   locator(selector: string): {
     count(): Promise<number>;
   };
+}
+
+/**
+ * Navigate to a URL using Chromium's address-bar transition (`Page.navigate`
+ * with `transitionType: 'typed'`) when CDP is available, falling back to
+ * `page.goto()` on lightweight mocks without CDP.
+ */
+export async function navigatePlatformUrl(
+  page: BrowserPage,
+  url: string,
+  options: { waitUntil?: 'commit' | 'domcontentloaded' | 'load'; timeoutMs?: number } = {},
+): Promise<unknown> {
+  const waitUntil = options.waitUntil ?? 'domcontentloaded';
+  const timeoutMs = options.timeoutMs ?? 45_000;
+  const ctx = typeof page.context === 'function' ? page.context() : undefined;
+  if (!ctx || typeof ctx.newCDPSession !== 'function') {
+    return page.goto(url, { waitUntil, timeout: timeoutMs });
+  }
+
+  const previousUrl = page.url();
+  const previousTimeOrigin = page.evaluate
+    ? await page.evaluate(() => window.performance?.timeOrigin ?? 0).catch(() => undefined)
+    : undefined;
+  const cdp = await ctx.newCDPSession(page as never);
+  try {
+    const result = await cdp.send('Page.navigate', { url, transitionType: 'typed' });
+    if (
+      result
+      && typeof result === 'object'
+      && 'errorText' in result
+      && typeof (result as { errorText?: unknown }).errorText === 'string'
+      && (result as { errorText: string }).errorText.length > 0
+    ) {
+      await page.waitForTimeout?.(250);
+      throw new Error(`${(result as { errorText: string }).errorText} at ${url}`);
+    }
+
+    if (page.waitForTimeout) {
+      for (let step = 0; step < 30; step += 1) {
+        const currentUrl = page.url();
+        if (currentUrl.startsWith('chrome-error://')) break;
+        const currentOrigin = page.evaluate
+          ? await page.evaluate(() => window.performance?.timeOrigin ?? 0).catch(() => undefined)
+          : undefined;
+        if (
+          currentUrl !== previousUrl
+          || (previousTimeOrigin !== undefined && currentOrigin !== undefined && currentOrigin !== previousTimeOrigin)
+        ) {
+          break;
+        }
+        await page.waitForTimeout(250);
+      }
+    }
+
+    await page.waitForLoadState?.('domcontentloaded', { timeout: Math.min(timeoutMs, 15_000) }).catch(() => undefined);
+    await page.waitForTimeout?.(350);
+
+    if (page.url().startsWith('chrome-error://') || await hasPlatformErrorSurface(page)) {
+      throw new Error(`net::ERR_HTTP_RESPONSE_CODE_FAILURE at ${url}`);
+    }
+    return undefined;
+  } finally {
+    await cdp.detach?.().catch(() => undefined);
+  }
 }
 
 /**
@@ -37,12 +109,12 @@ export async function gotoPlatformPage(
 ): Promise<unknown> {
   const timeoutMs = options.timeoutMs ?? 45_000;
   try {
-    const result = await page.goto(url, {
+    const result = await navigatePlatformUrl(page, url, {
       waitUntil: 'domcontentloaded',
-      timeout: timeoutMs,
+      timeoutMs,
     });
     await waitForPlatformPageReady(page, { timeoutMs });
-    if (await hasPlatformErrorSurface(page) && !(await clickPlatformReloadButton(page, { timeoutMs }))) {
+    if (await hasPlatformErrorSurface(page) && !(await retryPlatformPageReload(page, timeoutMs))) {
       throw new Error(`Trang không tải được sau khi click Reload: ${url}`);
     }
     return result;
@@ -55,7 +127,7 @@ export async function gotoPlatformPage(
     if (isHttpResponseCodeFailure(error) || isNavigationRace(error) || isNavigationTimeout(error)) {
       const sameRoute = isSamePlatformRoute(page.url(), url);
       const shouldReload = isHttpResponseCodeFailure(error) || sameRoute || await hasPlatformErrorSurface(page);
-      if (shouldReload && await clickPlatformReloadButton(page, { timeoutMs }) && isSamePlatformRoute(page.url(), url)) {
+      if (shouldReload && await retryPlatformPageReload(page, timeoutMs) && isSamePlatformRoute(page.url(), url)) {
         return undefined;
       }
     }
@@ -75,12 +147,12 @@ export async function gotoPlatformPage(
     let fallbackError: unknown;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
-        const result = await page.goto(fallbackUrl, {
+        const result = await navigatePlatformUrl(page, fallbackUrl, {
           waitUntil: 'domcontentloaded',
-          timeout: timeoutMs,
+          timeoutMs,
         });
         await waitForPlatformPageReady(page, { timeoutMs });
-        if (await hasPlatformErrorSurface(page) && !(await clickPlatformReloadButton(page, { timeoutMs }))) {
+        if (await hasPlatformErrorSurface(page) && !(await retryPlatformPageReload(page, timeoutMs))) {
           throw new Error(`Trang không tải được sau khi click Reload: ${fallbackUrl}`);
         }
         return result;
@@ -88,7 +160,7 @@ export async function gotoPlatformPage(
         fallbackError = retryError;
         if ((isHttpResponseCodeFailure(retryError) || isNavigationRace(retryError) || isNavigationTimeout(retryError))
           && (isHttpResponseCodeFailure(retryError) || isSamePlatformRoute(page.url(), fallbackUrl) || await hasPlatformErrorSurface(page))
-          && await clickPlatformReloadButton(page, { timeoutMs })
+          && await retryPlatformPageReload(page, timeoutMs)
           && isSamePlatformRoute(page.url(), fallbackUrl)) {
           return undefined;
         }
@@ -154,13 +226,25 @@ export async function clickPlatformReloadButton(
   return false;
 }
 
+async function retryPlatformPageReload(page: BrowserPage, timeoutMs: number): Promise<boolean> {
+  if (await clickPlatformReloadButton(page, { timeoutMs })) return true;
+  if (typeof page.reload !== 'function') return false;
+  try {
+    await page.reload({ waitUntil: 'commit', timeout: timeoutMs });
+    await waitForPlatformPageReady(page, { timeoutMs });
+    return !(await hasPlatformErrorSurface(page));
+  } catch {
+    return false;
+  }
+}
+
 /** Detect Chromium's rendered HTTP error page when navigation did not throw. */
 export async function hasPlatformErrorSurface(page: BrowserPage): Promise<boolean> {
   if (!page.evaluate) return false;
   try {
     const result = await page.evaluate(() => {
       const text = `${document.title ?? ''} ${document.body?.innerText ?? ''}`.replace(/\s+/g, ' ');
-      return /access to .* was denied|you don't have authorization to view this page|http error \d{3}|err_http_response_code_failure|this page (?:isn't|is not) working|this site can't be reached/i.test(text);
+      return /access to .* was denied|you don't have authorization to view this page|quyền truy cập .* bị từ chối|bạn không có quyền xem trang này|trang này hiện không hoạt động|không thể truy cập trang web này|http error \d{3}|err_http_response_code_failure|this page (?:isn't|is not) working|this site can't be reached/i.test(text);
     });
     return result === true;
   } catch {

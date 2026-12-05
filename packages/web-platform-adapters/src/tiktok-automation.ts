@@ -1,5 +1,6 @@
 import {
   gotoPlatformPage,
+  navigatePlatformUrl,
   waitForPlatformPageReady,
   type BrowserPage,
   type PlatformSession,
@@ -307,17 +308,79 @@ async function hasTikTokProfileSurface(page: EvaluatablePage): Promise<boolean> 
   return false;
 }
 
+async function clearTikTokWafChallengeCookie(page: EvaluatablePage): Promise<void> {
+  try {
+    await page.context?.()?.clearCookies?.({ name: '_waftokenid' });
+  } catch {
+    // Clearing a transient WAF cookie is best-effort and must never mask the primary navigation flow.
+  }
+}
+
+async function navigateTikTokUrl(page: EvaluatablePage, url: string): Promise<void> {
+  await navigatePlatformUrl(page, url, { waitUntil: 'commit', timeoutMs: tikTokNavigationTimeoutMs });
+  if (typeof page.context === 'function' && await hasTikTokDeniedDocument(page)) {
+    throw new Error(`net::ERR_HTTP_RESPONSE_CODE_FAILURE at ${url}`);
+  }
+}
+
+async function navigateTikTokViaSameOrigin(
+  page: EvaluatablePage,
+  url: string,
+  expectedMatcher: (currentUrl: string, expectedUrl: string) => boolean,
+): Promise<boolean> {
+  if (typeof page.context !== 'function' || typeof page.evaluate !== 'function') return false;
+
+  await clearTikTokWafChallengeCookie(page);
+  await waitForTikTokUi(page, 1_400, 2_200);
+
+  const currentUrl = page.url();
+  let onTikTokOrigin = false;
+  try {
+    onTikTokOrigin = /^(?:www\.)?tiktok\.com$/i.test(new URL(currentUrl).hostname);
+  } catch {
+    onTikTokOrigin = false;
+  }
+
+  if (!onTikTokOrigin || currentUrl.startsWith('chrome-error://') || await hasTikTokDeniedDocument(page)) {
+    try {
+      await navigateTikTokUrl(page, tiktokHomeUrl);
+      await waitForTikTokPageReady(page);
+      await dismissTikTokBlockingPopup(page);
+      await dismissTikTokCloseablePopup(page);
+      await waitForTikTokUi(page, 900, 1_500);
+    } catch {
+      return false;
+    }
+  }
+
+  try {
+    await page.evaluate((targetUrl) => {
+      if (targetUrl) window.location.assign(targetUrl);
+    }, url);
+    await page.waitForTimeout?.(1_000);
+    await waitForTikTokPageReady(page);
+    await dismissTikTokBlockingPopup(page);
+    await dismissTikTokCloseablePopup(page);
+    return expectedMatcher(page.url(), url)
+      && !(await hasTikTokDeniedDocument(page))
+      && !(await hasTikTokErrorSurface(page));
+  } catch {
+    return false;
+  }
+}
+
 async function gotoTikTokSurface(page: EvaluatablePage, url: string): Promise<void> {
   const currentUrl = page.url().split('?')[0];
   if (currentUrl === url.split('?')[0] && await hasTikTokProfileSurface(page)) return;
+  const hasBrowserContext = typeof page.context === 'function';
   let navigationError: unknown;
   let reloadAttempted = false;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       // TikTok can replace the document while DOMContentLoaded is pending.
-      // Commit is sufficient here; readiness is checked after the replacement
-      // document has settled.
-      await page.goto(url, { waitUntil: 'commit', timeout: tikTokNavigationTimeoutMs });
+      // Typed CDP navigation / commit is sufficient here; readiness is checked
+      // after the replacement document has settled.
+      await navigateTikTokUrl(page, url);
       navigationError = undefined;
       break;
     } catch (error) {
@@ -333,6 +396,10 @@ async function gotoTikTokSurface(page: EvaluatablePage, url: string): Promise<vo
       if (/ERR_HTTP_RESPONSE_CODE_FAILURE|HTTP ERROR 403/i.test(message) && !reloadAttempted) {
         reloadAttempted = true;
         if (await retryTikTokPageWithReload(page) && isTikTokProfilePath(page.url(), url)) {
+          navigationError = undefined;
+          break;
+        }
+        if (hasBrowserContext && await navigateTikTokViaSameOrigin(page, url, isTikTokProfilePath)) {
           navigationError = undefined;
           break;
         }
@@ -355,11 +422,12 @@ async function gotoTikTokSurface(page: EvaluatablePage, url: string): Promise<vo
 }
 
 async function gotoTikTokVideoPage(page: EvaluatablePage, url: string): Promise<void> {
+  const hasBrowserContext = typeof page.context === 'function';
   let lastError: unknown;
   let reloadAttempted = false;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      await page.goto(url, { waitUntil: 'commit', timeout: tikTokNavigationTimeoutMs });
+      await navigateTikTokUrl(page, url);
       lastError = undefined;
       break;
     } catch (error) {
@@ -375,6 +443,10 @@ async function gotoTikTokVideoPage(page: EvaluatablePage, url: string): Promise<
       if (/ERR_HTTP_RESPONSE_CODE_FAILURE|HTTP ERROR 403/i.test(message) && !reloadAttempted) {
         reloadAttempted = true;
         if (await retryTikTokPageWithReload(page) && isTikTokVideoPath(page.url(), url)) {
+          lastError = undefined;
+          break;
+        }
+        if (hasBrowserContext && await navigateTikTokViaSameOrigin(page, url, isTikTokVideoPath)) {
           lastError = undefined;
           break;
         }
@@ -503,7 +575,7 @@ async function hasTikTokDeniedDocument(page: EvaluatablePage): Promise<boolean> 
     const result = await page.evaluate(() => {
       const bodyText = (document.body?.innerText ?? '').replace(/\s+/g, ' ').trim();
       const title = document.title ?? '';
-      const hardDenied = /access to (?:www\.)?tiktok\.com was denied|you don't have authorization to view this page|http error 403|err_http_response_code_failure/i.test(`${title} ${bodyText}`);
+      const hardDenied = /access to (?:www\.)?tiktok\.com was denied|you don't have authorization to view this page|quyền truy cập (?:www\.)?tiktok\.com bị từ chối|bạn không có quyền xem trang này|http error 403|err_http_response_code_failure/i.test(`${title} ${bodyText}`);
       const waitingInterstitial = /^please wait\.?$/i.test(bodyText)
         && !document.querySelector('[data-e2e], input, button, video');
       return hardDenied || waitingInterstitial;
@@ -627,7 +699,7 @@ async function gotoTikTokSearchPage(page: EvaluatablePage, url: string): Promise
       // document after the response commits and Playwright then reports
       // ERR_ABORTED. The commit milestone is enough; result readiness is
       // checked by waitForTikTokVideoResults below.
-      await page.goto(url, { waitUntil: 'commit', timeout: tikTokNavigationTimeoutMs });
+      await navigateTikTokUrl(page, url);
       await waitForTikTokPageReady(page);
       await recoverTikTokErrorSurface(page, 'TikTok không hiển thị được trang Search video trong browser automation');
       return;
@@ -762,11 +834,28 @@ async function clickTikTokReloadButton(page: EvaluatablePage): Promise<boolean> 
 
 /** Retry the current TikTok URL exactly once using browser-native reload. */
 async function retryTikTokPageWithReload(page: EvaluatablePage): Promise<boolean> {
+  // Drop any stale ByteDance WAF cookie before retrying so the reloaded request
+  // does not immediately replay the rejected challenge state.
+  await clearTikTokWafChallengeCookie(page);
+  if (typeof page.context === 'function') {
+    await waitForTikTokUi(page, 1_000, 1_800);
+  }
   // Chromium error documents expose an in-page Reload control; prefer that
-  // real button when available. On TikTok's rendered 403/error surface there
-  // may be no such DOM control, so Ctrl+R is the cross-platform equivalent of
-  // pressing the browser toolbar Reload button.
+  // real button when available. When absent, use page.reload() rather than
+  // keyboard Control+R because CDP keyboard dispatch stays inside the DOM and
+  // does not reload a chrome-error:// document.
   if (await clickTikTokReloadButton(page)) return true;
+  if (typeof page.reload === 'function') {
+    try {
+      await page.reload({ waitUntil: 'commit', timeout: tikTokNavigationTimeoutMs });
+      await waitForTikTokPageReady(page);
+      await dismissTikTokBlockingPopup(page);
+      await dismissTikTokCloseablePopup(page);
+      return !(await hasTikTokDeniedDocument(page)) && !(await hasTikTokErrorSurface(page));
+    } catch {
+      return false;
+    }
+  }
   if (!page.keyboard?.press) return false;
   try {
     await page.keyboard.press('Control+R');
@@ -811,7 +900,7 @@ export async function enterTikTokRoot(page: EvaluatablePage, requestedHomeUrl?: 
   let reloadAttempted = false;
   for (const homeUrl of entryUrls) {
     try {
-      await page.goto(homeUrl, { waitUntil: 'commit', timeout: tikTokNavigationTimeoutMs });
+      await navigateTikTokUrl(page, homeUrl);
       await waitForTikTokPageReady(page);
       if (!(await hasTikTokDeniedDocument(page)) && !(await hasTikTokErrorSurface(page))) return;
       if (await retryTikTokPageWithReload(page)
@@ -1911,13 +2000,18 @@ async function hasVisibleTikTokCaptcha(page: EvaluatablePage): Promise<boolean> 
 const TIKTOK_CAPTCHA_ROOT_SELECTOR = [
   '.captcha_verify_container',
   '.captcha-verify-container',
-  '[class*="captcha_verify_container" i]',
-  '[class*="captcha-verify-container" i]',
+  '[class*="captcha_verify" i]',
+  '[class*="captcha-verify" i]',
+  '[class*="secsdk-captcha" i]',
   '[data-e2e*="captcha" i]',
-  '[data-e2e*="verify" i]',
+  '[data-e2e*="captcha-verify" i]',
   '[class*="bdturing" i]',
   '[class*="captcha" i]',
-  '[class*="verify" i]',
+  '[class*="verify-bar" i]',
+  '[class*="verify_bar" i]',
+  '[class*="verify-spin" i]',
+  '[class*="verify-modal" i]',
+  '[class*="verify-dialog" i]',
   '[id*="captcha" i]',
   '[id*="bdturing" i]',
   'iframe[src*="captcha" i]',
@@ -2584,9 +2678,11 @@ async function describeTikTokCaptchaSurface(page: EvaluatablePage): Promise<stri
           }
         };
         const surfaces = [...document.querySelectorAll<HTMLElement>('body *')]
-          .filter(element => visible(element) && /captcha|verify|bdturing|whirl|rotate|slide/i.test(
-            `${element.id} ${typeof element.className === 'string' ? element.className : ''} ${element.getAttribute('data-e2e') ?? ''}`,
-          ))
+          .filter((element) => {
+            if (!visible(element)) return false;
+            const markers = `${element.id} ${typeof element.className === 'string' ? element.className : ''} ${element.getAttribute('data-e2e') ?? ''}`;
+            return !/verify[-_]?badge/i.test(markers) && /captcha|verify|bdturing|whirl|rotate|slide/i.test(markers);
+          })
           .slice(0, 20)
           .map(element => ({
             tag: element.tagName,
@@ -2686,9 +2782,13 @@ async function inspectTikTokSearchState(page: EvaluatablePage): Promise<{ verifi
   try {
     const snapshot = await page.evaluate(() => {
       const bodyText = document.body?.innerText ?? '';
+      const notVerifiedBadge = (element: Element): boolean => !/verify[-_]?badge/i.test(
+        `${element.id} ${typeof element.className === 'string' ? element.className : ''} ${element.getAttribute('data-e2e') ?? ''}`,
+      );
       const challengeNode = [...document.querySelectorAll<HTMLElement>(
-        '[data-e2e*="captcha"], [data-e2e*="verify"], [class*="captcha"], [class*="verify"], [class*="bdturing"], [id*="captcha"], [id*="verify"], [id*="bdturing"]',
+        '.captcha_verify_container, .captcha-verify-container, [class*="captcha_verify" i], [class*="captcha-verify" i], [class*="secsdk-captcha" i], [data-e2e*="captcha" i], [data-e2e*="captcha-verify" i], [class*="bdturing" i], [class*="captcha" i], [class*="verify-bar" i], [class*="verify_bar" i], [class*="verify-spin" i], [class*="verify-modal" i], [class*="verify-dialog" i], [id*="captcha" i], [id*="bdturing" i]',
       )].some((element) => {
+        if (!notVerifiedBadge(element)) return false;
         const style = window.getComputedStyle(element);
         return style.display !== 'none' && style.visibility !== 'hidden' && element.getClientRects().length > 0;
       });
@@ -2717,10 +2817,13 @@ async function inspectTikTokSearchState(page: EvaluatablePage): Promise<{ verifi
               const style = window.getComputedStyle(element);
               return style.display !== 'none' && style.visibility !== 'hidden' && element.getClientRects().length > 0;
             };
+            const notVerifiedBadge = (element: Element): boolean => !/verify[-_]?badge/i.test(
+              `${element.id} ${typeof element.className === 'string' ? element.className : ''} ${element.getAttribute('data-e2e') ?? ''}`,
+            );
             const bodyText = document.body?.innerText ?? '';
             const challengeNode = [...document.querySelectorAll<HTMLElement>(
-              '[data-e2e*="captcha" i], [data-e2e*="verify" i], [class*="captcha" i], [class*="verify" i], [class*="bdturing" i], [id*="captcha" i], [id*="verify" i], [id*="bdturing" i]',
-            )].some(visible);
+              '.captcha_verify_container, .captcha-verify-container, [class*="captcha_verify" i], [class*="captcha-verify" i], [class*="secsdk-captcha" i], [data-e2e*="captcha" i], [data-e2e*="captcha-verify" i], [class*="bdturing" i], [class*="captcha" i], [class*="verify-bar" i], [class*="verify_bar" i], [class*="verify-spin" i], [class*="verify-modal" i], [class*="verify-dialog" i], [id*="captcha" i], [id*="bdturing" i]',
+            )].some((element) => notVerifiedBadge(element) && visible(element));
             const captchaSurface = [...document.querySelectorAll<HTMLElement>(
               '.captcha_verify_container, [class*="captcha_verify_container" i], [class*="captcha-verify-container" i], [class*="slidebar" i] [class*="drag" i]',
             )].some(visible);
@@ -2991,7 +3094,7 @@ export async function replyTikTokComments(
     let externalActionStarted = false;
     let targetCompleted = false;
     try {
-      await gotoTikTokVideoPage(page, videoUrl);
+      await openTikTokVideoPage(page, videoUrl);
       await waitForTikTokActionDelay(page);
       // Direct video routes do not always mount the comment drawer. Reply
       // controls only exist after the drawer is opened and its lazy content
@@ -3179,7 +3282,7 @@ export async function likeTikTokComments(
     let externalActionStarted = false;
     let targetCompleted = false;
     try {
-      await gotoTikTokVideoPage(page, videoUrl);
+      await openTikTokVideoPage(page, videoUrl);
       await waitForTikTokActionDelay(page);
       // A direct video route does not necessarily mount the comment drawer.
       // The old flow looked for like controls immediately and therefore saw

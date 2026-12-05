@@ -3,6 +3,7 @@ import test from 'node:test';
 import { request } from 'playwright';
 import {
   buildProxyWarnings,
+  checkProxyDnsLeak,
   classifyProxyIpType,
   parseDnsProbeResponse,
   parseIpIntelligenceResponse,
@@ -153,4 +154,16 @@ test('detects DNS country mismatches and builds warnings', () => {
   assert.equal(warnings.length, 2);
   assert.match(warnings[0]!, /Datacenter/i);
   assert.match(warnings[1]!, /DNS leak/i);
+});
+
+test('checkProxyDnsLeak fails open when context.newPage rejects (Please use browser.newContext())', async () => {
+  const fakePage = {
+    context: () => ({
+      newPage: async () => {
+        throw new Error('browserContext.newPage: Please use browser.newContext()');
+      },
+    }),
+  };
+  const result = await checkProxyDnsLeak(fakePage as never, { countryCode: 'VN', country: 'Vietnam' });
+  assert.equal(result, undefined);
 });

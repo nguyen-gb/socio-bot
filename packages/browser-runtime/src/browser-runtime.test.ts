@@ -5,8 +5,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
+  buildFingerprintChromiumArgs,
   buildProxyLaunchArgs,
   BrowserRuntime,
+  deriveDeterministicSeed,
+  normalizeFingerprintSeed,
   prepareProxyProfilePreferences,
 } from './browser-runtime';
 import { LocalObjectStorage, ProfileSnapshotStore } from '@socio/object-storage';
@@ -966,6 +969,64 @@ test('buildProxyLaunchArgs and prepareProxyProfilePreferences harden WebRTC and 
     assert.equal(saved.net.network_prediction_options, 2);
     assert.equal(saved.dns_over_https.mode, 'off');
     assert.equal(saved.webrtc.ip_handling_policy, 'disable_non_proxied_udp');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('fingerprint-chromium seed helpers and CLI args are deterministic and platform-aligned', async () => {
+  const seedA1 = deriveDeterministicSeed('profile-a');
+  const seedA2 = deriveDeterministicSeed('profile-a');
+  const seedB = deriveDeterministicSeed('profile-b');
+  assert.equal(seedA1, seedA2);
+  assert.notEqual(seedA1, seedB);
+  assert.ok(seedA1 >= 1 && seedA1 <= 2_147_483_647);
+
+  assert.equal(normalizeFingerprintSeed(123456, 'profile-a'), 123456);
+  assert.equal(normalizeFingerprintSeed(undefined, 'profile-a'), seedA1);
+  assert.equal(normalizeFingerprintSeed(0, 'profile-a'), seedA1);
+
+  assert.deepEqual(
+    buildFingerprintChromiumArgs({
+      seed: 987654,
+      platform: 'win32',
+      localeEnvironment: {
+        locale: 'en-US',
+        languages: ['en-US', 'en'],
+        timezoneId: 'America/Los_Angeles',
+        source: 'proxy-ip',
+      },
+      disableSpoofing: 'gpu',
+    }),
+    [
+      '--fingerprint=987654',
+      '--fingerprint-platform=windows',
+      '--fingerprint-brand=Chrome',
+      '--timezone=America/Los_Angeles',
+      '--lang=en-US',
+      '--accept-lang=en-US,en',
+      '--disable-spoofing=gpu',
+    ],
+  );
+
+  const root = await mkdtemp(join(tmpdir(), 'socio-fp-engine-missing-'));
+  const runtime = new BrowserRuntime(root, 1, Buffer.alloc(32, 7));
+  try {
+    await assert.rejects(
+      () => runtime.openProfile({
+        profileId: 'missing-bin',
+        engine: 'fingerprint-chromium',
+        executablePath: join(root, 'does-not-exist.exe'),
+      }),
+      /ENOENT|does-not-exist/,
+    );
+    await assert.rejects(
+      () => runtime.openProfile({
+        profileId: 'empty-bin',
+        engine: 'fingerprint-chromium',
+      }),
+      /executablePath is required/,
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }

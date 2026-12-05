@@ -1,7 +1,8 @@
-import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { access, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { chromium } from 'patchright';
-import type { BrowserContext, Page } from 'playwright';
+import type { Browser, BrowserContext, Page } from 'playwright';
 import type { PlatformSession } from '@socio/platform-core';
 import { SlotPool, type SlotLease } from './slot-pool';
 import { ProfileSessionCookies, type ProfileSessionStateOptions } from './profile-session-cookies';
@@ -15,6 +16,11 @@ import {
 } from './fingerprint-emulation';
 import type { BrowserLocaleEnvironment } from './ip-locale';
 import { createProxyRelay, type ActiveProxyRelay } from './local-proxy-relay';
+import {
+  isExternalBrowserEngine,
+  type AntidetectBrowserProvider,
+  type ExternalBrowserProviderName,
+} from './providers';
 
 const DEFAULT_EXECUTION_TIMEOUT_MS = 15 * 60_000;
 
@@ -31,11 +37,37 @@ export interface BrowserViewport {
 
 export type BrowserColorScheme = 'light' | 'dark' | 'no-preference';
 
+export type BrowserEngine = 'chrome' | 'fingerprint-chromium' | ExternalBrowserProviderName;
+
+export type CdpConnector = (endpoint: string, options?: { timeout?: number }) => Promise<Browser>;
+
+export interface ExternalProfileMarker {
+  provider: ExternalBrowserProviderName;
+  externalProfileId: string;
+  ownerId?: string;
+}
+
 export interface OpenProfileOptions {
   profileId: string;
   ownerId?: string;
   proxy?: RuntimeProxy;
   headless?: boolean;
+  /** Pluggable browser engine: stock Google Chrome, fingerprint-chromium, morelogin, or adspower. */
+  engine?: BrowserEngine;
+  /** External antidetect provider instance overriding the runtime registry. */
+  externalProvider?: AntidetectBrowserProvider;
+  /** Provider-side profile ID (envId for MoreLogin, user_id for AdsPower). */
+  externalProfileId?: string;
+  /** Human-friendly display name used when auto-creating a provider profile. */
+  profileName?: string;
+  /** Invoked when an external provider profile is created/resolved so callers can persist its ID. */
+  onExternalProfileBound?: (provider: ExternalBrowserProviderName, externalProfileId: string) => Promise<void> | void;
+  /** Absolute executable path when using a custom/patched Chromium binary. */
+  executablePath?: string;
+  /** Deterministic positive 32-bit hardware fingerprint seed for C++ engines. */
+  fingerprintSeed?: number;
+  /** Optional comma-separated spoofing domains to disable (`font,audio,canvas,clientrects,gpu`). */
+  fingerprintDisableSpoofing?: string;
   /** Installed browser channel. Defaults to the demo's Google Chrome Stable. */
   channel?: string;
   locale?: string;
@@ -70,6 +102,8 @@ export interface ManagedBrowserSession extends PlatformSession {
   page: Page;
   slot: number;
   processId?: number;
+  externalProvider?: ExternalBrowserProviderName;
+  externalProfileId?: string;
   signal?: AbortSignal;
   locale?: string;
   timezoneId?: string;
@@ -85,7 +119,10 @@ interface ActiveSession {
   lease: SlotLease;
   promise: Promise<ManagedBrowserSession>;
   closing?: Promise<void>;
-  record: BrowserProcessRecord;
+  record?: BrowserProcessRecord;
+  externalBrowser?: Browser;
+  externalProvider?: AntidetectBrowserProvider;
+  externalProfileId?: string;
   abort: AbortController;
   forcing?: Promise<void>;
   /** Set immediately before an intentional context.close() call. */
@@ -96,22 +133,33 @@ interface ActiveSession {
   relay?: ActiveProxyRelay;
 }
 
+export interface BrowserRuntimeExternalOptions {
+  externalProviders?: Partial<Record<ExternalBrowserProviderName, AntidetectBrowserProvider>>;
+  cdpConnector?: CdpConnector;
+}
+
 export class BrowserRuntime {
   private readonly slots: SlotPool;
   private readonly sessions = new Map<string, ActiveSession>();
   private readonly cookies: ProfileSessionCookies;
   private readonly processes: BrowserProcessRegistry;
   private readonly opening = new Map<string, Promise<ManagedBrowserSession>>();
+  private readonly externalProviders: Partial<Record<ExternalBrowserProviderName, AntidetectBrowserProvider>>;
+  private readonly connectOverCdp: CdpConnector;
 
   constructor(
     private readonly profileRoot: string,
     capacity: number,
     encryptionKey: Buffer,
     private readonly closeTimeoutMs = 8_000,
+    externalOptions?: BrowserRuntimeExternalOptions,
   ) {
     this.slots = new SlotPool(capacity);
     this.cookies = new ProfileSessionCookies(encryptionKey);
     this.processes = new BrowserProcessRegistry(profileRoot);
+    this.externalProviders = externalOptions?.externalProviders ?? {};
+    this.connectOverCdp = externalOptions?.cdpConnector
+      ?? ((endpoint, opts) => chromium.connectOverCDP(endpoint, opts) as unknown as Promise<Browser>);
   }
 
   get activeSessionCount(): number {
@@ -133,6 +181,10 @@ export class BrowserRuntime {
   }
 
   private async launch(options: OpenProfileOptions): Promise<ManagedBrowserSession> {
+    const engine: BrowserEngine = options.engine ?? 'chrome';
+    if (isExternalBrowserEngine(engine)) {
+      return this.launchExternal(engine, options);
+    }
     const lease = await this.slots.acquire(options.slotTimeoutMs);
     const profilePath = resolve(this.profileRoot, options.profileId);
     // A complete persistent profile already contains IndexedDB/OPFS and other
@@ -150,6 +202,15 @@ export class BrowserRuntime {
       relay = await createProxyRelay(options.proxy);
       const effectiveProxy = relay?.proxy;
       await prepareProxyProfilePreferences(profilePath, Boolean(effectiveProxy));
+      let executablePath: string | undefined;
+      if (engine === 'fingerprint-chromium') {
+        if (!options.executablePath?.trim()) {
+          throw new Error('executablePath is required when engine is fingerprint-chromium');
+        }
+        executablePath = options.executablePath.trim();
+        await access(executablePath);
+      }
+
       const localeEnvironment = options.localeEnvironment;
       sessionLocale = localeEnvironment;
       const effectiveFingerprint = localeEnvironment
@@ -164,7 +225,9 @@ export class BrowserRuntime {
         : options.fingerprint?.localeMode === 'auto'
           ? { ...options.fingerprint, localeMode: 'native' as const }
           : options.fingerprint;
-      const fingerprint = options.emulateFingerprint
+      // When running the C++ fingerprint-chromium engine, hardware spoofing is
+      // handled natively inside Chromium rather than via JS Proxy injection.
+      const fingerprint = engine === 'chrome' && options.emulateFingerprint
         ? await loadFingerprintEmulation(profilePath, {
           locale: localeEnvironment?.locale ?? options.locale,
           timezoneId: localeEnvironment?.timezoneId ?? options.timezoneId,
@@ -177,6 +240,13 @@ export class BrowserRuntime {
       const launchArgs = [
         `--socio-session-token=${record.token}`,
         ...buildProxyLaunchArgs(effectiveProxy),
+        ...(engine === 'fingerprint-chromium'
+          ? buildFingerprintChromiumArgs({
+              seed: normalizeFingerprintSeed(options.fingerprintSeed, options.profileId),
+              localeEnvironment,
+              disableSpoofing: options.fingerprintDisableSpoofing,
+            })
+          : []),
         // With viewport:null, this gives headed local runs the same initial
         // window behavior as a manually opened Chrome window. It is not
         // used in headless/container runs.
@@ -189,7 +259,9 @@ export class BrowserRuntime {
         args: launchArgs,
         timeout: 45_000,
         headless,
-        channel: options.channel ?? 'chrome',
+        ...(engine === 'fingerprint-chromium'
+          ? { executablePath }
+          : { channel: options.channel ?? 'chrome' }),
         // Patchright otherwise adds --no-sandbox by default. Keep the real
         // Chromium sandbox enabled so headed Chrome does not show the
         // unsupported command-line flag warning and retains normal isolation.
@@ -283,6 +355,117 @@ export class BrowserRuntime {
     catch (error) { await this.forceCloseProfile(options.profileId, options.ownerId); throw error; }
   }
 
+  private async launchExternal(
+    engine: ExternalBrowserProviderName,
+    options: OpenProfileOptions,
+  ): Promise<ManagedBrowserSession> {
+    const provider = options.externalProvider ?? this.externalProviders[engine];
+    if (!provider) {
+      throw new Error(`No external antidetect provider registered for engine ${engine}`);
+    }
+    const lease = await this.slots.acquire(options.slotTimeoutMs);
+    const profilePath = resolve(this.profileRoot, options.profileId);
+    const sessionLocale = options.localeEnvironment;
+    let externalBrowser: Browser | undefined;
+    let externalProfileId: string | undefined;
+    let context: BrowserContext | undefined;
+    try {
+      externalProfileId = await provider.ensureProfile({
+        profileId: options.profileId,
+        name: options.profileName?.trim() || `socio-${options.profileId.slice(0, 8)}`,
+        proxy: options.proxy,
+        localeEnvironment: sessionLocale,
+        externalProfileId: options.externalProfileId,
+      });
+      if (externalProfileId !== options.externalProfileId) {
+        await options.onExternalProfileBound?.(provider.name, externalProfileId);
+      }
+      await this.saveExternalMarker(options.profileId, {
+        provider: provider.name,
+        externalProfileId,
+        ownerId: options.ownerId,
+      });
+      const started = await provider.startProfile({
+        externalProfileId,
+        headless: options.headless ?? false,
+      });
+      externalBrowser = await this.connectOverCdp(started.cdpEndpoint, { timeout: 45_000 });
+      const contexts = externalBrowser.contexts();
+      context = (contexts[0] ?? (await externalBrowser.newContext())) as unknown as BrowserContext;
+      context.setDefaultTimeout(15_000);
+      context.setDefaultNavigationTimeout(45_000);
+    } catch (error) {
+      try {
+        await externalBrowser?.close().catch(() => undefined);
+        if (externalProfileId) {
+          await provider.stopProfile(externalProfileId).catch(() => undefined);
+        }
+        await this.removeExternalMarker(options.profileId).catch(() => undefined);
+      } finally {
+        lease.release();
+      }
+      throw error;
+    }
+
+    if (!context || !externalBrowser || !externalProfileId) {
+      lease.release();
+      throw new Error('External antidetect browser session was not initialized');
+    }
+
+    const abort = new AbortController();
+    const identity = {};
+    const promise = this.createManagedSession(
+      options.profileId,
+      context,
+      lease,
+      undefined,
+      identity,
+      abort,
+      sessionLocale,
+      { provider: provider.name, externalProfileId },
+    );
+    const active: ActiveSession = {
+      context,
+      profilePath,
+      ephemeral: false,
+      ownerId: options.ownerId,
+      identity,
+      lease,
+      promise,
+      externalBrowser,
+      externalProvider: provider,
+      externalProfileId,
+      abort,
+      persistenceAbort: new AbortController(),
+      sessionState: {
+        stateOrigins: options.sessionStateOrigins,
+        persistSessionStorage: options.persistSessionStorage,
+      },
+    };
+    this.sessions.set(options.profileId, active);
+    active.processWatchdog = setInterval(() => {
+      void this.watchProcess(options.profileId, active);
+    }, 2_500);
+    active.processWatchdog.unref?.();
+
+    const handleDisconnect = () => {
+      abort.abort(new Error('External browser was closed'));
+      const current = this.sessions.get(options.profileId);
+      if (current && !current.contextCloseRequested && !current.forcing) {
+        void this.forceCloseProfile(options.profileId, options.ownerId).catch(() => undefined);
+      }
+    };
+    externalBrowser.once('disconnected', handleDisconnect);
+    context.once('close', handleDisconnect);
+
+    try {
+      return await promise;
+    } catch (error) {
+      await this.forceCloseProfile(options.profileId, options.ownerId);
+      throw error;
+    }
+  }
+
   async withProfile<T>(
     options: OpenProfileOptions,
     callback: (session: ManagedBrowserSession) => Promise<T>,
@@ -316,6 +499,13 @@ export class BrowserRuntime {
       active.closing = (async () => {
         try {
           await withDeadline((async () => {
+            if (active.externalProvider && active.externalProfileId) {
+              active.contextCloseRequested = true;
+              await active.externalBrowser?.close().catch(() => undefined);
+              await active.externalProvider.stopProfile(active.externalProfileId);
+              await this.removeExternalMarker(profileId);
+              return;
+            }
             if (!active.ephemeral) {
               await this.cookies.save(
                 active.profilePath,
@@ -330,7 +520,9 @@ export class BrowserRuntime {
             // Playwright normally closes the persistent context's Chromium
             // tree. Verify the exact managed process as well so a crashed
             // root/child cannot leave a profile lock for the next run.
-            await this.processes.terminate(active.record);
+            if (active.record) {
+              await this.processes.terminate(active.record);
+            }
             if (active.ephemeral) await this.removeEphemeralProfile(active.profilePath);
           })(), this.closeTimeoutMs, 'Browser close timed out');
           if (active.record) await this.processes.forget(active.record);
@@ -353,6 +545,7 @@ export class BrowserRuntime {
         const current = this.sessions.get(profileId);
         if (current) return this.forceCloseProfile(profileId, ownerId);
       }
+      await withDeadline(this.recoverExternalMarker(profileId, ownerId), this.forceCloseTimeoutMs, 'External browser recovery timed out').catch(() => undefined);
       await withDeadline(this.processes.recover(profileId, ownerId), this.forceCloseTimeoutMs, 'Browser recovery timed out').catch(() => undefined);
       return;
     }
@@ -360,10 +553,26 @@ export class BrowserRuntime {
     if (!active.forcing) active.forcing = (async () => {
       active.abort.abort(new Error('Browser was force closed'));
       active.persistenceAbort.abort(new Error('Browser session state save cancelled'));
+      if (active.externalProvider && active.externalProfileId) {
+        active.contextCloseRequested = true;
+        await withDeadline(
+          (async () => {
+            await active.externalBrowser?.close().catch(() => undefined);
+            await active.externalProvider!.stopProfile(active.externalProfileId!);
+            await this.removeExternalMarker(profileId);
+          })(),
+          this.forceCloseTimeoutMs,
+          'External browser termination timed out',
+        ).catch(() => undefined);
+        this.release(profileId, active);
+        return;
+      }
       // Force-close is deliberately bounded. The browser may already be
       // gone, or Windows process inspection/taskkill may be unavailable; in
       // either case callers must not keep a worker session in CLOSING forever.
-      await withDeadline(this.processes.terminate(active.record), this.forceCloseTimeoutMs, 'Browser termination timed out').catch(() => undefined);
+      if (active.record) {
+        await withDeadline(this.processes.terminate(active.record), this.forceCloseTimeoutMs, 'Browser termination timed out').catch(() => undefined);
+      }
       if (active.ephemeral) {
         await withDeadline(this.removeEphemeralProfile(active.profilePath), this.forceCloseTimeoutMs, 'Ephemeral profile cleanup timed out').catch(() => undefined);
       }
@@ -383,20 +592,82 @@ export class BrowserRuntime {
     profileId: string,
     context: BrowserContext,
     lease: SlotLease,
-    record: BrowserProcessRecord,
+    record: BrowserProcessRecord | undefined,
     identity: object,
     abort: AbortController,
     localeEnvironment?: BrowserLocaleEnvironment,
+    external?: { provider: ExternalBrowserProviderName; externalProfileId: string },
   ): Promise<ManagedBrowserSession> {
-    const pages = context.pages();
-    const page = pages[0] ?? (await withDeadline(context.newPage(), 10_000, 'Browser page startup timed out'));
+    const existingPages = context.pages().filter((candidate) => !candidate.isClosed?.());
+    let page: BrowserContext['pages'] extends () => (infer P)[] ? P : never;
+    if (external) {
+      // Open a fresh controlled tab BEFORE closing restored or provider tabs
+      // so Chromium never closes its window by losing the last remaining tab.
+      page = await withDeadline(context.newPage(), 10_000, 'Browser page startup timed out');
+      for (const oldPage of existingPages) {
+        if (oldPage !== page && !oldPage.isClosed?.()) {
+          await oldPage.close?.().catch(() => undefined);
+        }
+      }
+      await page.bringToFront?.().catch(() => undefined);
+
+      const contextEvents = context as BrowserContext & {
+        on?: (event: string, listener: (candidate: typeof page) => void) => void;
+        off?: (event: string, listener: (candidate: typeof page) => void) => void;
+      };
+      if (typeof contextEvents.on === 'function' && typeof contextEvents.off === 'function') {
+        const watchedStartupPages = new WeakSet<object>();
+        const handleStartupPage = (candidate: typeof page) => {
+          if (!candidate || candidate === page || candidate.isClosed?.()) return;
+          const maybeCloseIfStartupTab = async () => {
+            if (candidate.isClosed?.()) return;
+            const currentUrl = typeof candidate.url === 'function' ? candidate.url() : '';
+            if (!currentUrl || !isExternalStartupTabUrl(currentUrl)) return;
+            await candidate.close?.().catch(() => undefined);
+            await page.bringToFront?.().catch(() => undefined);
+          };
+          const initialUrl = typeof candidate.url === 'function' ? candidate.url() : '';
+          if (initialUrl && isExternalStartupTabUrl(initialUrl)) {
+            void maybeCloseIfStartupTab();
+            return;
+          }
+          const pageEvents = candidate as typeof page & {
+            once?: (event: string, listener: () => void) => void;
+          };
+          if (typeof pageEvents.once === 'function' && !watchedStartupPages.has(candidate)) {
+            watchedStartupPages.add(candidate);
+            pageEvents.once('framenavigated', () => {
+              void maybeCloseIfStartupTab();
+            });
+          }
+        };
+        contextEvents.on('page', handleStartupPage);
+        const detachStartupListener = () => {
+          clearTimeout(cleanupTimer);
+          contextEvents.off?.('page', handleStartupPage);
+        };
+        const cleanupTimer = setTimeout(detachStartupListener, 3_500);
+        cleanupTimer.unref?.();
+        abort.signal.addEventListener('abort', detachStartupListener, { once: true });
+      }
+    } else {
+      page = existingPages[0] ?? (await withDeadline(context.newPage(), 10_000, 'Browser page startup timed out'));
+      for (const extraPage of existingPages.slice(1)) {
+        if (extraPage !== page && !extraPage.isClosed?.()) {
+          await extraPage.close?.().catch(() => undefined);
+        }
+      }
+      await page.bringToFront?.().catch(() => undefined);
+    }
 
     return {
       context,
       page,
       profileId,
       slot: lease.slot,
-      processId: record.pid,
+      processId: record?.pid,
+      externalProvider: external?.provider,
+      externalProfileId: external?.externalProfileId,
       signal: abort.signal,
       locale: localeEnvironment?.locale,
       timezoneId: localeEnvironment?.timezoneId,
@@ -424,6 +695,17 @@ export class BrowserRuntime {
     const active = this.sessions.get(profileId);
     if (!active || active !== expected || active.forcing) return;
     try {
+      if (active.externalProvider && active.externalProfileId) {
+        if (!active.externalProvider.isProfileActive) return;
+        const alive = await active.externalProvider.isProfileActive(active.externalProfileId);
+        if (alive === false) {
+          const error = new Error('Managed external antidetect browser exited unexpectedly');
+          active.abort.abort(error);
+          await this.forceCloseProfile(profileId, active.ownerId);
+        }
+        return;
+      }
+      if (!active.record) return;
       const alive = await this.processes.isAlive(active.record);
       if (alive === false) {
         const error = new Error('Managed Chromium process exited unexpectedly');
@@ -434,6 +716,45 @@ export class BrowserRuntime {
       // Process inspection is best-effort. The normal Playwright close event
       // and task deadline remain the fallback when inspection is unavailable.
     }
+  }
+
+  private externalMarkerPath(profileId: string): string {
+    if (!/^[a-zA-Z0-9_-]+$/.test(profileId)) throw new Error('Invalid browser profile id');
+    return join(this.profileRoot, '.processes', `${profileId}.external.json`);
+  }
+
+  private async saveExternalMarker(profileId: string, marker: ExternalProfileMarker): Promise<void> {
+    const dir = join(this.profileRoot, '.processes');
+    await mkdir(dir, { recursive: true });
+    const target = this.externalMarkerPath(profileId);
+    const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+    await writeFile(tmp, JSON.stringify(marker), { mode: 0o600 });
+    await rename(tmp, target);
+  }
+
+  private async removeExternalMarker(profileId: string): Promise<void> {
+    await rm(this.externalMarkerPath(profileId), { force: true });
+  }
+
+  private async recoverExternalMarker(profileId: string, ownerId?: string): Promise<void> {
+    const markerPath = this.externalMarkerPath(profileId);
+    let marker: ExternalProfileMarker | undefined;
+    try {
+      marker = JSON.parse(await readFile(markerPath, 'utf8')) as ExternalProfileMarker;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+    if (!marker?.provider || !marker?.externalProfileId) {
+      await rm(markerPath, { force: true });
+      return;
+    }
+    if (ownerId && marker.ownerId !== ownerId) return;
+    const provider = this.externalProviders[marker.provider];
+    if (provider) {
+      await provider.stopProfile(marker.externalProfileId);
+    }
+    await rm(markerPath, { force: true });
   }
 
   private async removeEphemeralProfile(profilePath: string): Promise<void> {
@@ -516,4 +837,51 @@ export async function prepareProxyProfilePreferences(profilePath: string, hasPro
   } finally {
     await rm(temporary, { force: true }).catch(() => undefined);
   }
+}
+
+export function isExternalStartupTabUrl(url: string): boolean {
+  return /^https?:\/\/(?:[^/]*\.)?(?:morelogin\.(?:com|net|io)|adspower\.(?:net|com)|local\.adspower\.net)/i.test(url)
+    || /^chrome-extension:\/\/[^/]+\/(?:start|index|home|checkip|newtab)/i.test(url)
+    || /^https?:\/\/(?:127\.0\.0\.1|localhost):\d+\/(?:.*(?:morelogin|checkip|env|start))/i.test(url);
+}
+
+export function deriveDeterministicSeed(profileId: string): number {
+  const value = createHash('sha256')
+    .update(`socio-fingerprint-seed:${profileId}`)
+    .digest()
+    .readUInt32BE(0) & 0x7fff_ffff;
+  return Math.max(1, value);
+}
+
+export function normalizeFingerprintSeed(seed: number | undefined, profileId: string): number {
+  if (typeof seed === 'number' && Number.isInteger(seed) && seed >= 1 && seed <= 2_147_483_647) {
+    return seed;
+  }
+  return deriveDeterministicSeed(profileId);
+}
+
+export function buildFingerprintChromiumArgs(options: {
+  seed: number;
+  localeEnvironment?: BrowserLocaleEnvironment;
+  disableSpoofing?: string;
+  platform?: NodeJS.Platform;
+}): string[] {
+  const platform = options.platform ?? process.platform;
+  const fingerprintPlatform = platform === 'win32' ? 'windows' : platform === 'darwin' ? 'macos' : 'linux';
+  const args = [
+    `--fingerprint=${options.seed.toString()}`,
+    `--fingerprint-platform=${fingerprintPlatform}`,
+    '--fingerprint-brand=Chrome',
+  ];
+  if (options.localeEnvironment) {
+    args.push(
+      `--timezone=${options.localeEnvironment.timezoneId}`,
+      `--lang=${options.localeEnvironment.locale}`,
+      `--accept-lang=${options.localeEnvironment.languages.join(',')}`,
+    );
+  }
+  if (options.disableSpoofing?.trim()) {
+    args.push(`--disable-spoofing=${options.disableSpoofing.trim()}`);
+  }
+  return args;
 }

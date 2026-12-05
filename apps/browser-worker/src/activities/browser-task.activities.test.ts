@@ -423,3 +423,128 @@ test('campaign keeps one browser open while the same profile still has following
     assert.equal(profileUpdates.at(-1)?.status, 'LEASED');
   } finally { Context.current = original; }
 });
+
+test('TikTok IM route interception and tracing are skipped for external non-DM runs', async () => {
+  const original = Context.current;
+  Context.current = () => ({ heartbeat: () => {}, info: { attempt: 1 } }) as unknown as Context;
+  try {
+    const runTikTokFixture = async (
+      action: 'REPLY_TIKTOK_COMMENTS' | 'MESSAGE_TIKTOK_FOLLOWERS',
+      payload: Record<string, unknown>,
+      browserEngine: 'chrome' | 'morelogin',
+    ) => {
+      let currentUrl = 'https://www.tiktok.com/en';
+      const routePatterns: string[] = [];
+      let traceStarts = 0;
+      let traceStops = 0;
+      let captureTraces = 0;
+      const context = {
+        cookies: async () => [{ name: 'sessionid', value: 'valid-session' }],
+        addCookies: async () => undefined,
+        route: async (pattern: string) => { routePatterns.push(pattern); },
+        tracing: {
+          start: async () => { traceStarts += 1; },
+          stop: async () => { traceStops += 1; },
+        },
+      };
+      const emptyLocator = (): any => ({
+        first() { return this; },
+        nth() { return this; },
+        count: async () => 0,
+        isVisible: async () => false,
+      });
+      const page = {
+        url: () => currentUrl,
+        title: async () => 'TikTok',
+        goto: async (target: string) => { currentUrl = target; },
+        waitForLoadState: async () => undefined,
+        waitForTimeout: async () => undefined,
+        keyboard: { press: async () => undefined },
+        evaluate: async () => false,
+        locator: () => emptyLocator(),
+        on: () => undefined,
+        off: () => undefined,
+      };
+      const row = {
+        id,
+        organizationId: 'org',
+        accountId: id,
+        action,
+        platform: 'TIKTOK',
+        payload,
+        status: 'QUEUED',
+        approvalStatus: 'APPROVED',
+        attemptCount: 0,
+        maxAttempts: 1,
+        workflowId: undefined,
+        cancelledAt: null,
+        pausedAt: null,
+        campaign: null,
+        account: {
+          status: 'READY',
+          username: 'nguyentran',
+          browserProfile: { id: 'profile', metadata: { externalProfiles: { morelogin: 'env-1' } }, sessions: [] },
+          proxyBinding: null,
+        },
+      };
+      const prisma = {
+        task: {
+          findUnique: async () => row,
+          findUniqueOrThrow: async () => row,
+          updateMany: async () => ({ count: 1 }),
+          update: async () => ({}),
+        },
+        platformAccount: { update: async () => ({}), updateMany: async () => ({ count: 0 }) },
+        browserProfile: { update: async () => ({}), updateMany: async () => ({ count: 0 }) },
+        browserSession: {
+          create: async () => ({ id: 'browser-session' }),
+          updateMany: async () => ({ count: 1 }),
+          update: async () => ({}),
+        },
+        taskRun: { create: async () => ({ id: 'run' }), update: async () => ({}) },
+        $transaction: async (input: any) => typeof input === 'function' ? input(prisma) : Promise.all(input),
+      };
+      const service = new BrowserTaskActivities(
+        prisma as never,
+        { withLease: async (_: string, callback: any) => callback() } as never,
+        { workerId: 'worker' } as never,
+        { restore: async () => undefined, capture: async () => undefined } as never,
+        { temporaryPath: async () => 'fixture.har', captureScreenshot: async () => undefined, captureFailure: async () => undefined, captureTrace: async () => { captureTraces += 1; }, captureConsoleLog: async () => undefined, captureHar: async () => undefined } as never,
+        {} as never,
+        {
+          get: (name: string) => {
+            if (name === 'browserEngine') return browserEngine;
+            if (name === 'browserCloseDelayMs') return 0;
+            if (name === 'nodeEnv') return 'development';
+            return undefined;
+          },
+        } as never,
+        { withProfile: async (_: unknown, callback: any) => callback({ page, context, profileId: 'profile', slot: 0 }) } as never,
+        {} as never,
+      );
+      await service.executeBrowserTask({ taskId: id });
+      return { routePatterns, traceStarts, traceStops, captureTraces };
+    };
+
+    const replyMoreLogin = await runTikTokFixture(
+      'REPLY_TIKTOK_COMMENTS',
+      { name: 'Campaign reply', videoUrls: ['https://www.tiktok.com/@a/video/1'], text: 'hi', maxReplies: 1, intervalSeconds: 10 },
+      'morelogin',
+    );
+    assert.deepEqual(replyMoreLogin.routePatterns, []);
+    assert.equal(replyMoreLogin.traceStarts, 0);
+    assert.equal(replyMoreLogin.traceStops, 0);
+    assert.equal(replyMoreLogin.captureTraces, 0);
+
+    const dmChrome = await runTikTokFixture(
+      'MESSAGE_TIKTOK_FOLLOWERS',
+      { name: 'Campaign dm', username: '@target', text: 'hi', maxFollowers: 1, intervalSeconds: 10 },
+      'chrome',
+    );
+    assert.deepEqual(dmChrome.routePatterns, ['**/v2/message/get_by_user_init**']);
+    assert.equal(dmChrome.traceStarts, 1);
+    assert.equal(dmChrome.traceStops + dmChrome.captureTraces, 1);
+  } finally {
+    Context.current = original;
+  }
+});

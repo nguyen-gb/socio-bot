@@ -439,6 +439,7 @@ export default function TikTokWorkspace({ accounts, canOperate, canAdmin, onNavi
         try {
           await apiJson('/api/tasks/batch/approve', { taskIds: batch.tasks.map(task => task.id) });
         } catch (approvalError) {
+          setCreationKey(crypto.randomUUID());
           setCreateOpen(false);
           await tasks.refetch();
           const reason = approvalError instanceof Error ? approvalError.message : String(approvalError);
@@ -446,6 +447,7 @@ export default function TikTokWorkspace({ accounts, canOperate, canAdmin, onNavi
         }
       }
       await tasks.refetch();
+      setCreationKey(crypto.randomUUID());
       setCreateOpen(false);
       setSelectedCampaignId(batch.tasks[0]?.batchId ?? batch.tasks[0]?.id);
       setSelectedVideoUrls([]);
@@ -496,6 +498,8 @@ export default function TikTokWorkspace({ accounts, canOperate, canAdmin, onNavi
 
   const startActionFromSelection = () => {
     if (!selectedVideoUrls.length || !selectedCampaign) return;
+    setError(undefined);
+    setCreationKey(crypto.randomUUID());
     setAccountScope('SELECTED');
     setAccountIds(selectedSourceAccount && queueableAccounts.some(account => account.id === selectedSourceAccount) ? [selectedSourceAccount] : []);
     setCreateMode('ACTION'); setCreateOpen(true); setActionMode('COMMENT'); setActionText(''); setActionIntervalRange([8, 12]); setMediaAssetIds([]);

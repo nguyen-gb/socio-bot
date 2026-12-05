@@ -2,12 +2,13 @@ import {
   resolveProxyIntelligence,
   withDeadline,
   type BrowserLocaleEnvironment,
+  type ExternalProfileBindings,
   type FingerprintEmulationOverrides,
   type ManagedBrowserSession,
   type ProxyIpIntelligence,
   type RuntimeProxy,
 } from '@socio/browser-runtime';
-import { clickPlatformReloadButton, gotoPlatformPage, waitForPlatformPageReady } from '@socio/platform-core';
+import { clickPlatformReloadButton, gotoPlatformPage, navigatePlatformUrl, waitForPlatformPageReady } from '@socio/platform-core';
 import type { BrowserContext } from 'playwright';
 import type { ProfileCredentials } from '../secrets/secrets.service';
 import { classifyChallengePage } from './challenge-signals';
@@ -208,12 +209,12 @@ export async function isPlatformChallenged(
       const visibleChallengeText = platformName === 'TIKTOK'
         ? [...document.querySelectorAll<HTMLElement>([
           '[data-e2e*="captcha" i]',
-          '[data-e2e*="verify" i]',
+          '[data-e2e*="verify" i]:not([data-e2e*="badge" i])',
           '[class*="captcha" i]',
-          '[class*="verify" i]',
+          '[class*="verify" i]:not([class*="badge" i])',
           '[class*="bdturing" i]',
           '[id*="captcha" i]',
-          '[id*="verify" i]',
+          '[id*="verify" i]:not([id*="badge" i])',
           '[id*="bdturing" i]',
         ].join(','))]
           .filter(visible)
@@ -285,7 +286,7 @@ async function hasUnusableTikTokDocument(session: ManagedBrowserSession): Promis
       };
       const bodyText = (document.body?.innerText ?? '').replace(/\s+/g, ' ').trim();
       const title = document.title ?? '';
-      if (/access to (?:www\.)?tiktok\.com was denied|you don't have authorization to view this page|http error 403|err_http_response_code_failure/i.test(`${title} ${bodyText}`)) return true;
+      if (/access to (?:www\.)?tiktok\.com was denied|you don't have authorization to view this page|quyền truy cập (?:www\.)?tiktok\.com bị từ chối|bạn không có quyền xem trang này|http error 403|err_http_response_code_failure/i.test(`${title} ${bodyText}`)) return true;
       if (/^please wait\.?$/i.test(bodyText) && !document.querySelector('[data-e2e], input, button, video')) return true;
       const hasRetry = [...document.querySelectorAll('button,a')]
         .filter(visible)
@@ -376,7 +377,7 @@ async function gotoTikTokEntryPage(page: ManagedBrowserSession['page']): Promise
     try {
       let navigationError: unknown;
       try {
-        await page.goto(target, { waitUntil: 'commit', timeout: 45_000 });
+        await navigatePlatformUrl(page, target, { waitUntil: 'commit', timeoutMs: 45_000 });
       } catch (error) {
         navigationError = error;
       }
@@ -470,7 +471,7 @@ async function hasUnusableTikTokEntryDocument(page: ManagedBrowserSession['page'
     return await page.evaluate(() => {
       const bodyText = (document.body?.innerText ?? '').replace(/\s+/g, ' ').trim();
       const title = document.title ?? '';
-      if (/access to (?:www\.)?tiktok\.com was denied|you don't have authorization to view this page|http error 403|err_http_response_code_failure/i.test(`${title} ${bodyText}`)) return true;
+      if (/access to (?:www\.)?tiktok\.com was denied|you don't have authorization to view this page|quyền truy cập (?:www\.)?tiktok\.com bị từ chối|bạn không có quyền xem trang này|http error 403|err_http_response_code_failure/i.test(`${title} ${bodyText}`)) return true;
       if (/^please wait\.?$/i.test(bodyText) && !document.querySelector('[data-e2e], input, button, video')) return true;
       const hasRetry = [...document.querySelectorAll('button,a')]
         .some(element => /refresh|try again|tải lại|thử lại/i.test((element as HTMLElement).innerText || element.getAttribute('aria-label') || ''));
@@ -731,6 +732,21 @@ export function parseCookieInput(input: string, targetUrl: string): BrowserCooki
       ...(sameSite ? { sameSite } : {}),
     } satisfies BrowserCookie;
   });
+}
+
+export function profileExternalBindings(value: unknown): ExternalProfileBindings {
+  const metadata = asRecord(value);
+  const raw = metadata.externalProfiles;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const record = raw as Record<string, unknown>;
+  const bindings: ExternalProfileBindings = {};
+  if (typeof record.morelogin === 'string' && record.morelogin.trim()) {
+    bindings.morelogin = record.morelogin.trim();
+  }
+  if (typeof record.adspower === 'string' && record.adspower.trim()) {
+    bindings.adspower = record.adspower.trim();
+  }
+  return bindings;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {

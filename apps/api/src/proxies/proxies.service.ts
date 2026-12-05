@@ -4,6 +4,7 @@ import {
   ConflictException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { ApiEnvironment } from '../config/environment';
@@ -12,6 +13,12 @@ import type { CreateProxyDto } from './dto/create-proxy.dto';
 import type { UpdateProxyDto } from './dto/update-proxy.dto';
 import { CredentialVaultService } from '../credentials/credential-vault.service';
 import { TemporalClientService } from '../temporal/temporal-client.service';
+import {
+  MoreLoginProvisioningService,
+  extractMoreLoginEnvId,
+  formatMoreLoginProfileName,
+  toMoreLoginProxy,
+} from '../accounts/morelogin-provisioning.service';
 
 @Injectable()
 export class ProxiesService {
@@ -20,6 +27,7 @@ export class ProxiesService {
     private readonly config: ConfigService<ApiEnvironment, true>,
     private readonly vault: CredentialVaultService,
     private readonly temporal: TemporalClientService,
+    @Optional() private readonly moreLogin?: MoreLoginProvisioningService,
   ) {}
 
   async list(organizationId: string) {
@@ -112,8 +120,36 @@ export class ProxiesService {
       throw new ConflictException('Kiểm tra proxy thành công trước khi gán profile');
     }
 
-    await this.prisma.$transaction(async (transaction) => {
-      await transaction.proxy.update({
+    const syncMoreLogin = Boolean(this.moreLogin?.isEnabled() && (connectionChanged || accountIds !== undefined));
+    const previousBindings = syncMoreLogin
+      ? await this.prisma.accountProxyBinding.findMany({
+          where: { proxyId: id },
+          include: {
+            account: {
+              select: {
+                id: true,
+                platform: true,
+                username: true,
+                browserProfile: { select: { id: true, metadata: true } },
+              },
+            },
+          },
+        })
+      : [];
+    const targetAccounts = syncMoreLogin && !connectionChanged && accountIds?.length
+      ? await this.prisma.platformAccount.findMany({
+          where: { id: { in: accountIds }, organizationId },
+          select: {
+            id: true,
+            platform: true,
+            username: true,
+            browserProfile: { select: { id: true, metadata: true } },
+          },
+        })
+      : [];
+
+    const updatedProxy = await this.prisma.$transaction(async (transaction) => {
+      const updated = await transaction.proxy.update({
         where: { id: proxy.id },
         data: {
           name: input.name,
@@ -162,17 +198,56 @@ export class ProxiesService {
           });
         }
       }
+      return updated;
     });
+
+    if (this.moreLogin?.isEnabled()) {
+      if (connectionChanged) {
+        await this.clearBoundMoreLoginProxies(previousBindings.map((b) => b.account));
+      } else if (accountIds !== undefined) {
+        const nextSet = new Set(accountIds);
+        await this.clearBoundMoreLoginProxies(
+          previousBindings.filter((b) => !nextSet.has(b.accountId)).map((b) => b.account),
+        );
+        const proxyPayload = toMoreLoginProxy(updatedProxy, this.vault);
+        for (const target of targetAccounts) {
+          const envId = extractMoreLoginEnvId(target.browserProfile?.metadata);
+          if (!envId || !target.browserProfile || !proxyPayload) continue;
+          await this.moreLogin.ensureProfile({
+            profileId: target.browserProfile.id,
+            name: formatMoreLoginProfileName(target.platform, target.username, target.browserProfile.id),
+            externalProfileId: envId,
+            proxy: proxyPayload,
+            locale: updatedProxy.locale ?? undefined,
+          });
+        }
+      }
+    }
     return this.getPresented(organizationId, id);
   }
 
   async remove(organizationId: string, id: string) {
     await this.find(organizationId, id);
     await this.ensureNoActiveBindings(id);
+    const previousBindings = this.moreLogin?.isEnabled()
+      ? await this.prisma.accountProxyBinding.findMany({
+          where: { proxyId: id },
+          include: {
+            account: {
+              select: {
+                browserProfile: { select: { metadata: true } },
+              },
+            },
+          },
+        })
+      : [];
     await this.prisma.$transaction(async (transaction) => {
       await transaction.accountProxyBinding.deleteMany({ where: { proxyId: id } });
       await transaction.proxy.delete({ where: { id } });
     });
+    if (this.moreLogin?.isEnabled()) {
+      await this.clearBoundMoreLoginProxies(previousBindings.map((b) => b.account));
+    }
     return { deleted: true };
   }
 
@@ -297,6 +372,19 @@ export class ProxiesService {
       update: { proxyId },
       include: { proxy: true },
     });
+    if (this.moreLogin?.isEnabled() && account.browserProfile) {
+      const envId = extractMoreLoginEnvId(account.browserProfile.metadata);
+      const proxyPayload = toMoreLoginProxy(binding.proxy, this.vault);
+      if (envId && proxyPayload) {
+        await this.moreLogin.ensureProfile({
+          profileId: account.browserProfile.id,
+          name: formatMoreLoginProfileName(account.platform, account.username, account.browserProfile.id),
+          externalProfileId: envId,
+          proxy: proxyPayload,
+          locale: binding.proxy.locale ?? undefined,
+        });
+      }
+    }
     return { ...binding, proxy: withoutSecret(binding.proxy) };
   }
 
@@ -333,7 +421,25 @@ export class ProxiesService {
       throw new ConflictException('Cannot release proxy during an active session');
     }
     await this.prisma.accountProxyBinding.delete({ where: { accountId } });
+    if (this.moreLogin?.isEnabled() && binding.account.browserProfile) {
+      const envId = extractMoreLoginEnvId(binding.account.browserProfile.metadata);
+      if (envId) {
+        await this.moreLogin.clearProfileProxy(envId);
+      }
+    }
     return { released: true };
+  }
+
+  private async clearBoundMoreLoginProxies(
+    accounts: Array<{ browserProfile?: { metadata: unknown } | null }>,
+  ): Promise<void> {
+    if (!this.moreLogin?.isEnabled()) return;
+    for (const account of accounts) {
+      const envId = extractMoreLoginEnvId(account.browserProfile?.metadata);
+      if (envId) {
+        await this.moreLogin.clearProfileProxy(envId);
+      }
+    }
   }
 
   private async find(organizationId: string, id: string) {

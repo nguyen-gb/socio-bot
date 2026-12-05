@@ -4,7 +4,8 @@ import type {
   LoginSessionResult,
   LoginSessionWorkflowInput,
 } from '@socio/contracts';
-import { withDeadline, type BrowserRuntime, type ManagedBrowserSession } from '@socio/browser-runtime';
+import { isExternalBrowserEngine, withDeadline, type BrowserEngine, type BrowserRuntime, type ManagedBrowserSession } from '@socio/browser-runtime';
+import type { Prisma } from '@socio/database';
 import { Context } from '@temporalio/activity';
 import { ApplicationFailure } from '@temporalio/common';
 import type { WorkerEnvironment } from '../config/environment';
@@ -16,7 +17,7 @@ import { ProfileSnapshotsService } from '../storage/profile-snapshots.service';
 import { WorkerRegistryService } from '../worker-registry/worker-registry.service';
 import { SecretsService } from '../secrets/secrets.service';
 import { AntiCaptchaService } from '../captcha/anticaptcha.service';
-import { initializePlatformSession, isPlatformAuthenticated, isPlatformChallenged, platformHomeUrl, platformSessionStateOrigins, profileFingerprintSettings, profileLoginSettings, proxyLocaleEnvironment, refreshProxyLocaleEnvironment, PLATFORM_LOGIN, type SupportedPlatform } from './platform-login';
+import { initializePlatformSession, isPlatformAuthenticated, isPlatformChallenged, platformHomeUrl, platformSessionStateOrigins, profileExternalBindings, profileFingerprintSettings, profileLoginSettings, proxyLocaleEnvironment, refreshProxyLocaleEnvironment, PLATFORM_LOGIN, type SupportedPlatform } from './platform-login';
 export { parseCookieInput } from './platform-login';
 
 @Injectable()
@@ -59,6 +60,7 @@ export class LoginSessionActivities {
       let managed: ManagedBrowserSession | undefined;
       let slotId: string | undefined;
       let completion: LoginSessionResult['status'] | undefined;
+      let isExternalEngine = false;
       const complete = (status: LoginSessionResult['status']): LoginSessionResult => { completion = status; return { status }; };
       const activityContext = Context.current();
       const heartbeat = setInterval(() => {
@@ -109,8 +111,26 @@ export class LoginSessionActivities {
             },
           }).catch(() => undefined);
         }
-        Context.current().heartbeat({ stage: 'restoring_profile_snapshot' });
-        await this.snapshots.restore(requestedSession.profile);
+        if (assignedProxy && (assignedProxy.ipType === 'datacenter' || assignedProxy.dnsLeak === true)) {
+          this.logger.warn(`Proxy ${assignedProxy.name} network advisory for profile ${requestedSession.profileId}: ipType=${assignedProxy.ipType ?? 'unknown'}, dnsLeak=${String(assignedProxy.dnsLeak ?? false)}`);
+        }
+        const rawEngine = this.config.get('browserEngine', { infer: true });
+        const engine: BrowserEngine = rawEngine === 'fingerprint-chromium' || rawEngine === 'morelogin' || rawEngine === 'adspower'
+          ? rawEngine
+          : 'chrome';
+        isExternalEngine = isExternalBrowserEngine(engine);
+        const rawExecutablePath = this.config.get('browserExecutablePath', { infer: true });
+        const executablePath = typeof rawExecutablePath === 'string' ? rawExecutablePath : undefined;
+        const rawDisableSpoofing = this.config.get('browserFingerprintDisableSpoofing', { infer: true });
+        const fingerprintDisableSpoofing = typeof rawDisableSpoofing === 'string' ? rawDisableSpoofing : undefined;
+        const externalBindings = profileExternalBindings(requestedSession.profile.metadata);
+        const profileName = requestedSession.profile.account.username?.trim()
+          ? `${requestedSession.profile.account.platform}-${requestedSession.profile.account.username.trim()}`
+          : `socio-${requestedSession.profileId.slice(0, 8)}`;
+        if (!isExternalEngine) {
+          Context.current().heartbeat({ stage: 'restoring_profile_snapshot' });
+          await this.snapshots.restore(requestedSession.profile);
+        }
         Context.current().heartbeat({ stage: 'opening_login_browser' });
         managed = await this.runtime.openProfile({
           profileId: requestedSession.profileId,
@@ -121,6 +141,27 @@ export class LoginSessionActivities {
           // Keep development headed for local debugging, while production
           // uses the same headless policy as campaign execution.
           headless: this.config.get('browserHeadless', { infer: true }),
+          engine,
+          profileName,
+          externalProfileId: isExternalBrowserEngine(engine) ? externalBindings[engine] : undefined,
+          onExternalProfileBound: async (provider, externalProfileId) => {
+            const currentMetadata = requestedSession.profile.metadata && typeof requestedSession.profile.metadata === 'object' && !Array.isArray(requestedSession.profile.metadata)
+              ? (requestedSession.profile.metadata as Record<string, unknown>)
+              : {};
+            const nextExternal = {
+              ...(currentMetadata.externalProfiles && typeof currentMetadata.externalProfiles === 'object' && !Array.isArray(currentMetadata.externalProfiles)
+                ? (currentMetadata.externalProfiles as Record<string, unknown>)
+                : {}),
+              [provider]: externalProfileId,
+            };
+            await this.prisma.browserProfile.update({
+              where: { id: requestedSession.profileId },
+              data: { metadata: { ...currentMetadata, externalProfiles: nextExternal } as Prisma.InputJsonObject },
+            });
+          },
+          fingerprintSeed: requestedSession.profile.fingerprintSeed ?? undefined,
+          fingerprintDisableSpoofing,
+          executablePath,
           channel: this.config.get('browserChannel', { infer: true }),
           // Direct connections use Chrome/server-native locale and timezone.
           locale: undefined,
@@ -272,7 +313,7 @@ export class LoginSessionActivities {
           await withDeadline(this.gateway.unregister(requestedSession.id), 5_000, 'Remote browser cleanup timed out').catch(() => undefined);
           try {
             await managed?.close();
-            if (managed) {
+            if (managed && !isExternalEngine) {
               Context.current().heartbeat({ stage: 'saving_profile_snapshot' });
               await this.snapshots.capture(requestedSession.profileId);
             } else {

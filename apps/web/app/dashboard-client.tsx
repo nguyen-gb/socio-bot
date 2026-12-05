@@ -22,7 +22,6 @@ import {
   Select,
   Space,
   Statistic,
-  Switch,
   Table,
   Tag,
   Tooltip,
@@ -72,23 +71,12 @@ interface Account {
   externalId?: string;
   platform: string;
   status: string;
-  browserProfile?: { hasCookies?: boolean; hasPassword?: boolean; fingerprint?: BrowserFingerprintConfig };
+  browserProfile?: {
+    hasCookies?: boolean;
+    hasPassword?: boolean;
+    externalProfiles?: { morelogin?: string };
+  };
   proxyBinding?: { proxy: { id: string; name: string; status: string } };
-}
-
-interface BrowserFingerprintConfig {
-  mode?: 'auto' | 'native' | 'custom';
-  localeMode?: 'auto' | 'configured' | 'native';
-  locale: string;
-  languages: string[];
-  timezoneId: string;
-}
-
-interface FingerprintFormValue {
-  mode: 'auto' | 'native';
-  locale: string;
-  languages: string[];
-  timezoneId: string;
 }
 
 interface ProxyItem {
@@ -155,7 +143,7 @@ interface AccountFormValue {
   password?: string;
   cookies?: string;
   openAfterCreate?: boolean;
-  fingerprint: FingerprintFormValue;
+  moreloginProfileId?: string;
 }
 
 interface ProxyFormValue {
@@ -233,64 +221,6 @@ function activityResourceLabel(resourceType: string): string {
   } as Record<string, string>)[resourceType] ?? resourceType;
 }
 
-const fingerprintPresets: Record<string, { languages: string[]; timezones: string[] }> = {
-  'vi-VN': { languages: ['vi-VN', 'vi'], timezones: ['Asia/Ho_Chi_Minh'] },
-  'en-US': { languages: ['en-US', 'en'], timezones: ['America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles'] },
-  'en-GB': { languages: ['en-GB', 'en'], timezones: ['Europe/London'] },
-  'ja-JP': { languages: ['ja-JP', 'ja'], timezones: ['Asia/Tokyo'] },
-  'ko-KR': { languages: ['ko-KR', 'ko'], timezones: ['Asia/Seoul'] },
-  'th-TH': { languages: ['th-TH', 'th'], timezones: ['Asia/Bangkok'] },
-  'id-ID': { languages: ['id-ID', 'id'], timezones: ['Asia/Jakarta', 'Asia/Makassar', 'Asia/Jayapura'] },
-  'zh-CN': { languages: ['zh-CN', 'zh'], timezones: ['Asia/Shanghai'] },
-  'zh-TW': { languages: ['zh-TW', 'zh'], timezones: ['Asia/Taipei'] },
-  'de-DE': { languages: ['de-DE', 'de'], timezones: ['Europe/Berlin'] },
-  'fr-FR': { languages: ['fr-FR', 'fr'], timezones: ['Europe/Paris'] },
-  'es-ES': { languages: ['es-ES', 'es'], timezones: ['Europe/Madrid'] },
-};
-
-function fingerprintPreset(locale: string) {
-  const base = locale.split('-')[0] ?? locale;
-  return fingerprintPresets[locale] ?? { languages: [locale, base], timezones: ['UTC'] };
-}
-
-function defaultFingerprintForm(locale = 'vi-VN'): FingerprintFormValue {
-  const preset = fingerprintPreset(locale);
-  return {
-    mode: 'native',
-    locale,
-    languages: [...preset.languages],
-    timezoneId: preset.timezones[0] ?? 'UTC',
-  };
-}
-
-function fingerprintToForm(value?: BrowserFingerprintConfig): FingerprintFormValue {
-  if (!value) return defaultFingerprintForm();
-  const preset = fingerprintPreset(value.locale);
-  return {
-    mode: value.mode === 'native' ? 'native' : 'auto',
-    locale: value.locale,
-    // Locale is the source of truth. Older records may still contain these
-    // fields, but they must not override the locale-derived bundle.
-    languages: [...preset.languages],
-    timezoneId: preset.timezones[0] ?? 'UTC',
-  };
-}
-
-function normalizeFingerprintForm(value: Partial<FingerprintFormValue>): BrowserFingerprintConfig {
-  const defaults = defaultFingerprintForm(value.locale ?? 'vi-VN');
-  const merged = { ...defaults, ...value };
-  const preset = fingerprintPreset(merged.locale);
-  return {
-    mode: merged.mode,
-    localeMode: 'auto',
-    locale: merged.locale,
-    // Keep the API contract backwards-compatible while exposing only Locale
-    // in the form. Runtime code also derives these values from the same locale.
-    languages: [...preset.languages],
-    timezoneId: preset.timezones[0] ?? 'UTC',
-  };
-}
-
 async function getJson<T>(path: string): Promise<T> {
   const response = await fetch(path, { cache: 'no-store' });
   if (response.status === 401) window.location.assign('/login');
@@ -342,7 +272,6 @@ export default function DashboardClient() {
     platform: 'FACEBOOK',
     label: '',
     openAfterCreate: true,
-    fingerprint: defaultFingerprintForm(),
   });
   const [proxyInitialValues, setProxyInitialValues] = useState<ProxyFormValue>({
     name: '',
@@ -519,7 +448,6 @@ export default function DashboardClient() {
       platform: 'FACEBOOK',
       label: '',
       openAfterCreate: true,
-      fingerprint: defaultFingerprintForm(),
     });
     setAccountModalOpen(true);
   };
@@ -540,7 +468,7 @@ export default function DashboardClient() {
       password: credentials.password,
       cookies: credentials.cookies,
       openAfterCreate: false,
-      fingerprint: fingerprintToForm(account.browserProfile?.fingerprint),
+      moreloginProfileId: account.browserProfile?.externalProfiles?.morelogin,
     });
     setAccountModalOpen(true);
   };
@@ -555,13 +483,21 @@ export default function DashboardClient() {
       || authentication.login !== (accountInitialValues.login?.trim() || undefined)
       || authentication.password !== (accountInitialValues.password || undefined)
       || authentication.cookies !== (accountInitialValues.cookies?.trim() || undefined);
+    const moreloginId = values.moreloginProfileId?.trim();
+    const prevMorelogin = editingAccount?.browserProfile?.externalProfiles?.morelogin;
+    const externalProfilesPatch: { morelogin?: string | null } = {};
+    if (moreloginId) {
+      if (moreloginId !== prevMorelogin) externalProfilesPatch.morelogin = moreloginId;
+    } else if (prevMorelogin) {
+      externalProfilesPatch.morelogin = null;
+    }
     const payload = {
       platform: !editingAccount || values.platform !== editingAccount.platform ? values.platform : undefined,
       username: values.label,
       externalId: values.externalId?.trim() || (editingAccount ? null : undefined),
       proxyId: values.proxyId || (editingAccount ? null : undefined),
       ...(authenticationChanged ? { authentication } : {}),
-      fingerprint: normalizeFingerprintForm(values.fingerprint),
+      ...(Object.keys(externalProfilesPatch).length > 0 ? { externalProfiles: externalProfilesPatch } : {}),
     };
     const saved = await perform(
       editingAccount ? `account-edit-${editingAccount.id}` : 'account-create',
@@ -974,6 +910,12 @@ export default function DashboardClient() {
               { title: 'Nền tảng', dataIndex: 'platform', render: (value: string) => <Tag>{value}</Tag> },
               { title: 'Đăng nhập', width: 190, render: (_: unknown, item: Account) => loginFlow(item.browserProfile) },
               { title: 'Trạng thái', dataIndex: 'status', render: (value: string) => <StatusTag value={value} /> },
+              {
+                title: 'MoreLogin',
+                render: (_: unknown, item: Account) => item.browserProfile?.externalProfiles?.morelogin
+                  ? <Tag>{item.browserProfile.externalProfiles.morelogin}</Tag>
+                  : <span className="muted">Chưa gắn (sửa để tạo)</span>,
+              },
               { title: 'Proxy', render: (_: unknown, item: Account) => item.proxyBinding?.proxy.name ?? <span className="muted">Không dùng</span> },
               {
                 title: 'Thao tác',
@@ -1290,25 +1232,14 @@ export default function DashboardClient() {
             <Input.TextArea rows={5} className="code-input" placeholder="Không bắt buộc · c_user=...; xs=..." />
           </Form.Item>
           <Alert type="info" showIcon title="Thứ tự đăng nhập: Cookie → tài khoản/mật khẩu → bạn tiếp tục thao tác thủ công nếu vẫn chưa đăng nhập được. Dữ liệu được mã hóa khi lưu." />
-          <Divider titlePlacement="start">Môi trường trình duyệt theo profile</Divider>
-          <Row gutter={16}>
-            <Col xs={24} sm={12}>
-              <Form.Item
-                name={['fingerprint', 'mode']}
-                label="Desktop bundle (JS)"
-                extra="Khuyến nghị tắt để dùng Native Chrome sạch (tránh cảnh báo giả lập trên scanbrowser.net). Chỉ bật khi worker đặt BROWSER_FINGERPRINT_EMULATION=true."
-                getValueProps={(value: FingerprintFormValue['mode'] | undefined) => ({ checked: value !== 'native' })}
-                getValueFromEvent={(checked: boolean) => (checked ? 'auto' : 'native')}
-              >
-                <Switch />
-              </Form.Item>
-            </Col>
-          </Row>
-          <Alert
-            type="info"
-            showIcon
-            title="Locale, ngôn ngữ và múi giờ dùng kết quả đã lưu khi kiểm tra proxy. Profile không dùng proxy sẽ giữ nguyên môi trường native của server."
-          />
+          <Divider titlePlacement="start">Profile MoreLogin</Divider>
+          <Form.Item
+            name="moreloginProfileId"
+            label="MoreLogin Env ID (tùy chọn)"
+            extra="Dán Environment ID có sẵn trên MoreLogin hoặc để trống để tự động tạo mới ngay khi lưu. Proxy gán cho tài khoản sẽ tự đồng bộ sang MoreLogin."
+          >
+            <Input placeholder="Để trống để tự tạo profile MoreLogin ngay khi lưu" />
+          </Form.Item>
           {!editingAccount ? (
             <Form.Item name="openAfterCreate" valuePropName="checked" className="modal-checkbox">
               <Checkbox>Mở browser ngay sau khi tạo</Checkbox>
@@ -1392,16 +1323,6 @@ export default function DashboardClient() {
               </Form.Item>
             </Col>
           </Row>
-          <Form.Item noStyle shouldUpdate={(previous, current) => previous.protocol !== current.protocol}>
-            {({ getFieldValue }) => getFieldValue('protocol') === 'SOCKS5' ? (
-              <Alert
-                className="inline-alert"
-                type="warning"
-                showIcon
-                title="Playwright chỉ hỗ trợ SOCKS5 không có username/password. Hãy để trống hai trường xác thực hoặc dùng HTTP/HTTPS."
-              />
-            ) : null}
-          </Form.Item>
           {editingProxy && proxyReady(editingProxy) ? (
             <Form.Item
               name="accountIds"

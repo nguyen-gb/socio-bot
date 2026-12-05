@@ -12,6 +12,12 @@ export const accountAuthenticationSchema = z
     message: 'Login and password must be provided together',
   });
 
+export const externalBrowserProfilesSchema = z.object({
+  morelogin: z.string().trim().min(1).max(128).nullable().optional(),
+  adspower: z.string().trim().min(1).max(128).nullable().optional(),
+});
+export type ExternalBrowserProfilesInput = z.infer<typeof externalBrowserProfilesSchema>;
+
 export const createAccountSchema = z.object({
   platform: platformSchema.default('FACEBOOK'),
   username: z.string().trim().min(1).max(255).optional(),
@@ -19,6 +25,7 @@ export const createAccountSchema = z.object({
   proxyId: z.uuid().nullish().transform(value => value ?? undefined),
   authentication: accountAuthenticationSchema.default({}),
   fingerprint: browserFingerprintSchema.optional(),
+  externalProfiles: externalBrowserProfilesSchema.optional(),
 });
 export type CreateAccountInput = z.infer<typeof createAccountSchema>;
 
@@ -30,6 +37,8 @@ export const updateAccountSchema = z
     proxyId: z.uuid().nullable().optional(),
     authentication: accountAuthenticationSchema.optional(),
     fingerprint: browserFingerprintSchema.optional(),
+    externalProfiles: externalBrowserProfilesSchema.optional(),
+    regenerateFingerprintSeed: z.boolean().optional(),
   })
   .refine((value) => Object.keys(value).length > 0, {
     message: 'At least one account field is required',

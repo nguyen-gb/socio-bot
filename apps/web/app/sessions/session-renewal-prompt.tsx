@@ -82,7 +82,7 @@ export function SessionRenewalPrompt({ sessionId, expiresAt, enabled, container,
     getContainer={container}
     closable={false}
     keyboard={false}
-    maskClosable={false}
+    mask={{ closable: false }}
     centered
     footer={[
       <Button key="decline" disabled={renewing} onClick={dismiss}>Không ({remaining})</Button>,

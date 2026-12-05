@@ -1035,6 +1035,287 @@ test('TikTok like keeps the configured target when the comment drawer is unavail
   assert.equal(entry?.reason, 'Không mở được danh sách comment TikTok');
 });
 
+test('TikTok video navigation uses typed CDP Page.navigate and detaches session when available', async () => {
+  const videoUrl = 'https://www.tiktok.com/@creator/video/1234567890123456789';
+  let currentUrl = 'https://www.tiktok.com/en';
+  let gotoCalls = 0;
+  let detached = 0;
+  const cdpCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+  const page = {
+    url: () => currentUrl,
+    title: async () => 'TikTok',
+    goto: async () => { gotoCalls += 1; },
+    waitForLoadState: async () => undefined,
+    waitForTimeout: async () => undefined,
+    context: () => ({
+      newCDPSession: async () => ({
+        send: async (method: string, params?: Record<string, unknown>) => {
+          cdpCalls.push({ method, params });
+          if (method === 'Page.navigate' && typeof params?.url === 'string') {
+            currentUrl = params.url;
+          }
+          return { frameId: 'frame-1', loaderId: 'loader-1' };
+        },
+        detach: async () => { detached += 1; },
+      }),
+    }),
+    locator: () => ({ count: async () => 0 }),
+  };
+
+  const result = await likeTikTokComments(
+    session(page as unknown as BrowserPage),
+    { videoUrls: [videoUrl], maxLikes: 1 },
+  );
+
+  assert.equal(gotoCalls, 0);
+  assert.equal(detached, 1);
+  assert.deepEqual(cdpCalls, [
+    { method: 'Page.navigate', params: { url: videoUrl, transitionType: 'typed' } },
+  ]);
+  assert.equal(result.reason, 'Không mở được danh sách comment TikTok');
+});
+
+test('TikTok video navigation clears _waftokenid and recovers via same-origin navigation after 403', async () => {
+  const videoUrl = 'https://www.tiktok.com/@creator/video/1234567890123456789';
+  let currentUrl = 'https://www.tiktok.com/en';
+  let reloadCalls = 0;
+  const assignCalls: string[] = [];
+  const clearedCookies: Array<{ name?: string | RegExp }> = [];
+  const page = {
+    url: () => currentUrl,
+    title: async () => currentUrl.startsWith('chrome-error://') ? 'HTTP ERROR 403' : 'TikTok',
+    goto: async () => { throw new Error('page.goto should not be used when CDP is available'); },
+    reload: async () => {
+      reloadCalls += 1;
+      currentUrl = 'chrome-error://chromewebdata/';
+      throw new Error(`net::ERR_HTTP_RESPONSE_CODE_FAILURE at ${videoUrl}`);
+    },
+    waitForLoadState: async () => undefined,
+    waitForTimeout: async () => undefined,
+    evaluate: async (fn: (arg?: unknown) => unknown, arg?: unknown) => {
+      const source = fn.toString();
+      if (source.includes('window.location.assign')) {
+        assignCalls.push(String(arg));
+        currentUrl = String(arg);
+        return undefined;
+      }
+      if (source.includes('performance?.timeOrigin')) return 1;
+      if (source.includes('access to (?:www\\.)?tiktok\\.com was denied')) {
+        return currentUrl.startsWith('chrome-error://');
+      }
+      return false;
+    },
+    context: () => ({
+      clearCookies: async (options?: { name?: string | RegExp }) => {
+        if (options) clearedCookies.push(options);
+      },
+      newCDPSession: async () => ({
+        send: async (method: string, params?: Record<string, unknown>) => {
+          if (method === 'Page.navigate' && typeof params?.url === 'string') {
+            if (params.url === videoUrl) {
+              currentUrl = 'chrome-error://chromewebdata/';
+              return { errorText: 'net::ERR_HTTP_RESPONSE_CODE_FAILURE' };
+            }
+            currentUrl = params.url;
+          }
+          return { frameId: 'frame-1', loaderId: 'loader-1' };
+        },
+        detach: async () => undefined,
+      }),
+    }),
+    locator: () => ({ count: async () => 0 }),
+  };
+
+  const result = await likeTikTokComments(
+    session(page as unknown as BrowserPage),
+    { videoUrls: [videoUrl], maxLikes: 1 },
+  );
+
+  assert.equal(reloadCalls, 1);
+  assert.ok(clearedCookies.some((entry) => entry.name === '_waftokenid'));
+  assert.deepEqual(assignCalls, [videoUrl]);
+  assert.equal(result.reason, 'Không mở được danh sách comment TikTok');
+});
+
+test('TikTok denied-document check detects Vietnamese Chrome HTTP 403 copy', async () => {
+  const videoUrl = 'https://www.tiktok.com/@creator/video/7674869170550476053';
+  let currentUrl = videoUrl;
+  let reloadCalls = 0;
+  const page = {
+    url: () => currentUrl,
+    title: async () => 'www.tiktok.com',
+    goto: async () => undefined,
+    reload: async () => {
+      reloadCalls += 1;
+      throw new Error(`net::ERR_HTTP_RESPONSE_CODE_FAILURE at ${videoUrl}`);
+    },
+    waitForLoadState: async () => undefined,
+    waitForTimeout: async () => undefined,
+    evaluate: async (fn: (arg?: unknown) => unknown, arg?: unknown) => {
+      const prevDocument = (globalThis as { document?: unknown }).document;
+      (globalThis as { document?: unknown }).document = {
+        title: 'www.tiktok.com',
+        body: { innerText: 'Quyền truy cập www.tiktok.com bị từ chối\nBạn không có quyền xem trang này' },
+        querySelector: () => null,
+        querySelectorAll: () => [],
+      };
+      try {
+        return fn(arg);
+      } finally {
+        if (prevDocument === undefined) delete (globalThis as { document?: unknown }).document;
+        else (globalThis as { document?: unknown }).document = prevDocument;
+      }
+    },
+    context: () => ({
+      newCDPSession: async () => ({
+        send: async () => ({ frameId: 'frame-1', loaderId: 'loader-1' }),
+        detach: async () => undefined,
+      }),
+    }),
+    locator: () => ({ count: async () => 0 }),
+  };
+
+  const result = await replyTikTokComments(
+    session(page as unknown as BrowserPage),
+    { videoUrls: [videoUrl], text: 'Xin chào', maxReplies: 1 },
+  );
+
+  assert.equal(reloadCalls, 1);
+  assert.match(String(result.reason), /đã thử Reload.*HTTP 403.*7674869170550476053/i);
+});
+
+test('TikTok creator verified badge (SpanVerifyBadgeContainer) does not trigger CAPTCHA solving', async () => {
+  const videoUrl = 'https://www.tiktok.com/@ngocky004/video/7656837202311220500';
+  let currentUrl = videoUrl;
+  let realCaptchaVisible = false;
+  let postedReplies = 0;
+  let solveRotateCalls = 0;
+
+  const badgeClassName = 'css-t0gib4-7937d88b--SpanVerifyBadgeContainer e1vrkfz90';
+  const selectorMatchesVerifiedBadge = (selector: string): boolean => {
+    const parts = selector.split(',').map((part) => part.trim());
+    return parts.some((part) =>
+      /\[(?:class|data-e2e)\*="verify"(?:\s+i)?\]/i.test(part)
+      || (part === '.captcha_verify_container' && realCaptchaVisible),
+    );
+  };
+
+  const makePage = (): BrowserPage => {
+    let replyOpened = false;
+    let posted = false;
+    let editorValue = '';
+    const replyButton: any = {
+      count: async () => 1,
+      nth: () => replyButton,
+      isVisible: async () => true,
+      click: async () => { replyOpened = true; },
+    };
+    const replyEditor: any = {
+      count: async () => replyOpened ? 1 : 0,
+      nth: () => replyEditor,
+      isVisible: async () => replyOpened,
+      click: async () => undefined,
+      fill: async (value: string) => { editorValue = value; },
+      inputValue: async () => editorValue,
+      press: async (key: string) => { if (key === 'Enter') { posted = true; postedReplies += 1; } },
+    };
+    const postedComment: any = {
+      count: async () => posted ? 1 : 0,
+      nth: () => postedComment,
+      isVisible: async () => posted,
+      innerText: async () => 'Xin chào',
+    };
+    return {
+      url: () => currentUrl,
+      title: async () => 'TikTok',
+      goto: async (url: string) => { currentUrl = url; },
+      waitForTimeout: async () => undefined,
+      evaluate: async (fn: (arg?: unknown) => unknown, arg?: unknown) => {
+        if (typeof arg === 'string') {
+          const prevDocument = (globalThis as { document?: unknown }).document;
+          const prevGetComputedStyle = (globalThis as { getComputedStyle?: unknown }).getComputedStyle;
+          const prevWindow = (globalThis as { window?: unknown }).window;
+          const makeEl = (className: string) => ({
+            id: '',
+            tagName: 'SPAN',
+            className,
+            getAttribute: () => null,
+            getClientRects: () => [{ width: 14, height: 14 }],
+          });
+          (globalThis as { document?: unknown }).document = {
+            title: 'TikTok',
+            body: { innerText: 'Nắng quá' },
+            querySelector: () => null,
+            querySelectorAll: (sel: string) => {
+              const matched = [];
+              if (selectorMatchesVerifiedBadge(sel)) matched.push(makeEl(badgeClassName));
+              if (sel.includes('.captcha_verify_container') && realCaptchaVisible) {
+                matched.push(makeEl('captcha_verify_container'));
+              }
+              return matched;
+            },
+          };
+          const fakeComputedStyle = () => ({ display: 'block', visibility: 'visible', opacity: '1' });
+          (globalThis as { getComputedStyle?: unknown }).getComputedStyle = fakeComputedStyle;
+          (globalThis as { window?: unknown }).window = { getComputedStyle: fakeComputedStyle };
+          try {
+            return fn(arg);
+          } finally {
+            if (prevDocument === undefined) delete (globalThis as { document?: unknown }).document;
+            else (globalThis as { document?: unknown }).document = prevDocument;
+            if (prevGetComputedStyle === undefined) delete (globalThis as { getComputedStyle?: unknown }).getComputedStyle;
+            else (globalThis as { getComputedStyle?: unknown }).getComputedStyle = prevGetComputedStyle;
+            if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+            else (globalThis as { window?: unknown }).window = prevWindow;
+          }
+        }
+        return false;
+      },
+      locator: (selector: string) => {
+        if (selector.includes('contenteditable') || selector.includes('comment-reply-text') || selector.includes('Add a reply')) return replyEditor;
+        if (selector.includes('comment-reply') || selector.includes('aria-label*="Reply"') || selector.includes(':has-text("Reply")')) return replyButton;
+        if (selector.includes('comment-list') || selector.includes('comment-container') || selector.includes('comment-panel') || selector.includes('comment-input')) {
+          return { count: async () => 1, isVisible: async () => true };
+        }
+        if (selector.includes('comment-level') || selector.includes('comment-text') || selector.includes('comment-content')) {
+          return postedComment;
+        }
+        if (selectorMatchesVerifiedBadge(selector) || (selector.includes('.captcha_verify_container') && realCaptchaVisible)) {
+          return { count: async () => 1, nth: () => ({ isVisible: async () => true }) };
+        }
+        return { count: async () => 0 };
+      },
+    } as unknown as BrowserPage;
+  };
+
+  const solver = {
+    solveRotate: async () => {
+      solveRotateCalls += 1;
+      return 0.5;
+    },
+  };
+
+  // 1. Only creator verified badge present -> reply succeeds, solver never called.
+  const okResult = await replyTikTokComments(
+    { ...session(makePage()), beforeExternalAction: async () => undefined },
+    { videoUrls: [videoUrl], text: 'Xin chào', maxReplies: 1 },
+    solver,
+  );
+  assert.equal(postedReplies, 1);
+  assert.equal(okResult.sent, 1);
+  assert.equal(solveRotateCalls, 0);
+
+  // 2. Genuine .captcha_verify_container present -> still triggers CAPTCHA verification failure.
+  realCaptchaVisible = true;
+  const blockedResult = await replyTikTokComments(
+    { ...session(makePage()), beforeExternalAction: async () => undefined },
+    { videoUrls: [videoUrl], text: 'Xin chào', maxReplies: 1 },
+    solver,
+  );
+  assert.equal(blockedResult.sent, 0);
+  assert.match(String(blockedResult.reason), /TikTok CAPTCHA chưa được giải/i);
+});
+
 function session(page: BrowserPage): PlatformSession {
   return { profileId: 'test-profile', page };
 }

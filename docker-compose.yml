@@ -93,6 +93,11 @@ services:
       TEMPORAL_NAMESPACE: default
       TEMPORAL_TASK_QUEUE: browser-automation
       LOG_FILE: /var/log/socio/api.jsonl
+      BROWSER_ENGINE: ${BROWSER_ENGINE:-chrome}
+      MORELOGIN_API_URL: ${MORELOGIN_API_URL:-http://host.docker.internal:40000}
+      MORELOGIN_API_TOKEN: ${MORELOGIN_API_TOKEN:-}
+      MORELOGIN_OS_TYPE: ${MORELOGIN_OS_TYPE:-linux}
+    extra_hosts: ["host.docker.internal:host-gateway"]
     ports: ["3001:3001"]
     volumes:
       - browser-objects:/var/lib/socio/object-storage
@@ -133,7 +138,18 @@ services:
       PROFILE_ENCRYPTION_KEY: ${PROFILE_ENCRYPTION_KEY:?Set PROFILE_ENCRYPTION_KEY}
       SECRET_ROOT: /run/secrets/socio
       BROWSER_CHANNEL: chrome
-      BROWSER_HEADLESS: "true"
+      BROWSER_ENGINE: ${BROWSER_ENGINE:-chrome}
+      BROWSER_EXECUTABLE_PATH: ${BROWSER_EXECUTABLE_PATH:-}
+      BROWSER_FINGERPRINT_DISABLE_SPOOFING: ${BROWSER_FINGERPRINT_DISABLE_SPOOFING:-}
+      BROWSER_USE_XVFB: ${BROWSER_USE_XVFB:-true}
+      XVFB_SCREEN: ${XVFB_SCREEN:-1920x1080x24}
+      BROWSER_HEADLESS: ${BROWSER_HEADLESS:-false}
+      MORELOGIN_API_URL: ${MORELOGIN_API_URL:-http://host.docker.internal:40000}
+      MORELOGIN_API_TOKEN: ${MORELOGIN_API_TOKEN:-}
+      MORELOGIN_OS_TYPE: ${MORELOGIN_OS_TYPE:-linux}
+      ADSPOWER_API_URL: ${ADSPOWER_API_URL:-http://host.docker.internal:50325}
+      ADSPOWER_API_KEY: ${ADSPOWER_API_KEY:-}
+      ADSPOWER_GROUP_ID: ${ADSPOWER_GROUP_ID:-0}
       BROWSER_FINGERPRINT_EMULATION: ${BROWSER_FINGERPRINT_EMULATION:-false}
       BROWSER_TASK_TIMEOUT_MS: ${BROWSER_TASK_TIMEOUT_MS:-900000}
       ANTICAPTCHA_API_KEY: ${ANTICAPTCHA_API_KEY:-}
@@ -157,6 +173,7 @@ services:
       S3_SECRET_KEY: ${S3_SECRET_KEY:?Set S3_SECRET_KEY}
       S3_FORCE_PATH_STYLE: "true"
       LOG_FILE: /var/log/socio/browser-worker.jsonl
+    extra_hosts: ["host.docker.internal:host-gateway"]
     ports: ["3010:3010"]
     volumes:
       - browser-profiles:/var/lib/socio/profiles

@@ -14,7 +14,7 @@ import {
   type MaterializedScheduledTask,
   type MaterializeScheduledTaskInput,
 } from '@socio/contracts';
-import { withDeadline, type BrowserRuntime, type ManagedBrowserSession, type RuntimeProxy } from '@socio/browser-runtime';
+import { isExternalBrowserEngine, withDeadline, type BrowserEngine, type BrowserRuntime, type ManagedBrowserSession, type RuntimeProxy } from '@socio/browser-runtime';
 import { Prisma } from '@socio/database';
 import { FacebookAdapter } from '@socio/facebook-adapter';
 import {
@@ -46,7 +46,7 @@ import type { ObjectStorage } from '@socio/object-storage';
 import { OBJECT_STORAGE } from '../storage/object-storage.providers';
 import { loadTaskImages } from '../storage/task-images';
 import { AntiCaptchaService } from '../captcha/anticaptcha.service';
-import { initializePlatformSession, isPlatformAuthenticated, isPlatformChallenged, platformHomeUrl, platformSessionStateOrigins, profileFingerprintSettings, profileLoginSettings, proxyLocaleEnvironment, refreshProxyLocaleEnvironment } from './platform-login';
+import { initializePlatformSession, isPlatformAuthenticated, isPlatformChallenged, platformHomeUrl, platformSessionStateOrigins, profileExternalBindings, profileFingerprintSettings, profileLoginSettings, proxyLocaleEnvironment, refreshProxyLocaleEnvironment } from './platform-login';
 import { installTikTokImAuthBridge } from './tiktok-im-auth-bridge';
 
 const sharedTikTokSearchProfileId = 'search-tiktok-anonymous';
@@ -306,6 +306,13 @@ export class BrowserTaskActivities {
     let runtimeProfileId = profile.id;
     let browserCloseWaitCompleted = false;
     let browserRetainedForBatch = false;
+    const rawEngineConfig = this.config.get('browserEngine', { infer: true });
+    const resolvedEngine: BrowserEngine = tiktokSearchAction
+      ? 'chrome'
+      : rawEngineConfig === 'fingerprint-chromium' || rawEngineConfig === 'morelogin' || rawEngineConfig === 'adspower'
+        ? rawEngineConfig
+        : 'chrome';
+    const isExternalEngine = isExternalBrowserEngine(resolvedEngine);
     const actionProgressEntries: Array<Record<string, unknown>> = [];
     const waitForBrowserClose = async () => {
       if (browserCloseWaitCompleted) return;
@@ -347,7 +354,7 @@ export class BrowserTaskActivities {
           expiresAt: sessionExpiresAt,
         } });
       browserSessionId = browserSession.id;
-      if (!tiktokSearchAction && !reuseOpenBrowser) {
+      if (!tiktokSearchAction && !reuseOpenBrowser && !isExternalEngine) {
         Context.current().heartbeat({ stage: 'restoring_profile_snapshot' });
         await this.snapshots.restore(current.account.browserProfile ?? profile);
       }
@@ -397,12 +404,45 @@ export class BrowserTaskActivities {
             },
           }).catch(() => undefined);
         }
+        if (assignedProxy && (assignedProxy.ipType === 'datacenter' || assignedProxy.dnsLeak === true)) {
+          this.logger.warn(`Proxy ${assignedProxy.name} network advisory for task ${task.id}: ipType=${assignedProxy.ipType ?? 'unknown'}, dnsLeak=${String(assignedProxy.dnsLeak ?? false)}`);
+        }
+        const rawExecutablePath = this.config.get('browserExecutablePath', { infer: true });
+        const executablePath = typeof rawExecutablePath === 'string' ? rawExecutablePath : undefined;
+        const rawDisableSpoofing = this.config.get('browserFingerprintDisableSpoofing', { infer: true });
+        const fingerprintDisableSpoofing = typeof rawDisableSpoofing === 'string' ? rawDisableSpoofing : undefined;
+        const activeProfileMetadata = current.account.browserProfile?.metadata ?? profile.metadata;
+        const externalBindings = profileExternalBindings(activeProfileMetadata);
+        const profileName = current.account.username?.trim()
+          ? `${current.account.platform}-${current.account.username.trim()}`
+          : `socio-${profile.id.slice(0, 8)}`;
         result = await this.runtime.withProfile(
           {
             profileId: runtimeProfileId,
             ownerId: browserReuseKey ?? browserSession.id,
             proxy: runtimeProxy,
             headless: this.config.get('browserHeadless', { infer: true }),
+            engine: resolvedEngine,
+            profileName,
+            externalProfileId: isExternalBrowserEngine(resolvedEngine) ? externalBindings[resolvedEngine] : undefined,
+            onExternalProfileBound: async (provider, externalProfileId) => {
+              const currentMetadata = activeProfileMetadata && typeof activeProfileMetadata === 'object' && !Array.isArray(activeProfileMetadata)
+                ? (activeProfileMetadata as Record<string, unknown>)
+                : {};
+              const nextExternal = {
+                ...(currentMetadata.externalProfiles && typeof currentMetadata.externalProfiles === 'object' && !Array.isArray(currentMetadata.externalProfiles)
+                  ? (currentMetadata.externalProfiles as Record<string, unknown>)
+                  : {}),
+                [provider]: externalProfileId,
+              };
+              await this.prisma.browserProfile.update({
+                where: { id: profile.id },
+                data: { metadata: { ...currentMetadata, externalProfiles: nextExternal } as Prisma.InputJsonObject },
+              });
+            },
+            executablePath,
+            fingerprintSeed: tiktokSearchAction ? undefined : (current.account.browserProfile?.fingerprintSeed ?? profile.fingerprintSeed ?? undefined),
+            fingerprintDisableSpoofing,
             channel: this.config.get('browserChannel', { infer: true }),
             locale: undefined,
             timezoneId: undefined,
@@ -439,11 +479,16 @@ export class BrowserTaskActivities {
             };
             session.page.on('console', recordConsole);
             const captureTestScreenshots = this.shouldCaptureStepScreenshots(task);
-            await withDeadline(session.context.tracing.start({
-              screenshots: captureTestScreenshots,
-              snapshots: true,
-              sources: true,
-            }), 10_000, 'Trace startup timed out');
+            const enableTracing = !isExternalBrowserEngine(resolvedEngine) || captureTestScreenshots;
+            let tracingStarted = false;
+            if (enableTracing) {
+              await withDeadline(session.context.tracing.start({
+                screenshots: captureTestScreenshots,
+                snapshots: true,
+                sources: true,
+              }), 10_000, 'Trace startup timed out');
+              tracingStarted = true;
+            }
             let retainTrace = false;
             if (captureTestScreenshots) {
               await this.artifacts
@@ -472,7 +517,9 @@ export class BrowserTaskActivities {
                 authenticated = !blocked;
               }
               if (action.platform === 'TIKTOK' && tiktokBrowserAction && !tiktokSearchAction) {
-                await installTikTokImAuthBridge(session.context);
+                if (action.action === 'MESSAGE_TIKTOK_FOLLOWERS') {
+                  await installTikTokImAuthBridge(session.context);
+                }
                 const loginSettings = profileLoginSettings(current.account.browserProfile?.metadata);
                 const credentials = loginSettings.credentialsRef ? await this.secrets.profileCredentials(loginSettings.credentialsRef) : undefined;
                 // Every TikTok action starts from the ordinary root. Surface
@@ -646,12 +693,14 @@ export class BrowserTaskActivities {
                   .captureScreenshot(task.id, run.id, session.page, 'AFTER_SCREENSHOT')
                   .catch(() => undefined);
               }
-              if (retainTrace) {
-                await this.artifacts
-                  .captureTrace(task.id, run.id, session.context)
-                  .catch(() => undefined);
-              } else {
-                await withDeadline(session.context.tracing.stop(), 5_000, 'Trace cleanup timed out').catch(() => undefined);
+              if (tracingStarted) {
+                if (retainTrace) {
+                  await this.artifacts
+                    .captureTrace(task.id, run.id, session.context)
+                    .catch(() => undefined);
+                } else {
+                  await withDeadline(session.context.tracing.stop(), 5_000, 'Trace cleanup timed out').catch(() => undefined);
+                }
               }
               session.page.off('console', recordConsole);
               await this.artifacts
@@ -699,7 +748,7 @@ export class BrowserTaskActivities {
           await waitForBrowserClose();
           await this.runtime.closeProfile(runtimeProfileId, browserReuseKey ?? browserSessionId).catch(() => undefined);
         }
-        if (!tiktokSearchAction && !browserRetainedForBatch) {
+        if (!tiktokSearchAction && !browserRetainedForBatch && !isExternalEngine) {
           Context.current().heartbeat({ stage: 'saving_profile_snapshot' });
           try {
             await this.snapshots.capture(profile.id);

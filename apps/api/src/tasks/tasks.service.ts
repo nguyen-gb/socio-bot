@@ -206,6 +206,9 @@ export class TasksService {
         orderBy: { idempotencyKey: 'asc' },
       });
       if (created.length !== input.tasks.length) throw new ConflictException('Batch cũ chưa đầy đủ; hãy tạo campaign mới.');
+      if (created.some(task => task.action !== actions[0]!.action)) {
+        throw new ConflictException('Mã tạo campaign đã được dùng cho campaign khác; hãy tạo campaign mới.');
+      }
     }
 
     for (const task of created.filter(task => task.approvalStatus === 'NOT_REQUIRED' && !task.dispatchedAt)) {

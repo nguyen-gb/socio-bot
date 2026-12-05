@@ -17,6 +17,16 @@ export interface WorkerEnvironment {
   /** Maximum time a single browser action may run before a safe teardown. */
   browserTaskTimeoutMs: number;
   browserChannel?: string;
+  browserEngine: 'chrome' | 'fingerprint-chromium' | 'morelogin' | 'adspower';
+  browserExecutablePath?: string;
+  browserFingerprintDisableSpoofing?: string;
+  browserUseXvfb: boolean;
+  moreLoginApiUrl: string;
+  moreLoginApiToken?: string;
+  moreLoginOsType: 'windows' | 'macos' | 'linux';
+  adsPowerApiUrl: string;
+  adsPowerApiKey?: string;
+  adsPowerGroupId: string;
   browserLocale?: string;
   browserTimezoneId?: string;
   browserColorScheme?: 'light' | 'dark' | 'no-preference';
@@ -88,6 +98,7 @@ export function loadEnvironment(): WorkerEnvironment {
   if (nodeEnv === 'production' && tiktokSearchMode === 'fixture') {
     throw new Error('TIKTOK_SEARCH_MODE=fixture is only allowed outside production');
   }
+  const engineConfig = loadBrowserEngineConfig();
   return {
     nodeEnv,
     workerName:
@@ -101,11 +112,16 @@ export function loadEnvironment(): WorkerEnvironment {
     secretRoot: process.env.SECRET_ROOT ?? './secrets',
     browserSlots: positiveInteger(process.env.BROWSER_MAX_SLOTS, 4),
     // Keep the execution mode deterministic by deployment environment while
-    // allowing an explicit deployment override when a local worker should use
-    // the same headed Chrome surface as a manually opened browser.
+    // allowing an explicit deployment override. External antidetect providers
+    // and Xvfb runs default to headful (false) so Chrome/antidetect kernels do
+    // not expose detectable --headless flags and CDP screencasting stays live.
     browserHeadless: booleanValue(
       process.env.BROWSER_HEADLESS,
-      nodeEnv === 'production',
+      engineConfig.browserEngine === 'morelogin'
+        || engineConfig.browserEngine === 'adspower'
+        || engineConfig.browserUseXvfb
+        ? false
+        : nodeEnv === 'production',
     ),
     // Give Facebook's UI a short settling window after submit/confirmation
     // and before profile teardown. Override per deployment when a slower
@@ -113,6 +129,7 @@ export function loadEnvironment(): WorkerEnvironment {
     browserCloseDelayMs: positiveInteger(process.env.BROWSER_CLOSE_DELAY_MS, 5_000),
     browserTaskTimeoutMs: browserTaskTimeout(process.env.BROWSER_TASK_TIMEOUT_MS),
     browserChannel: optionalString(process.env.BROWSER_CHANNEL) ?? 'chrome',
+    ...engineConfig,
     browserLocale: browserLocale(process.env.BROWSER_LOCALE),
     browserTimezoneId: browserTimezone(process.env.BROWSER_TIMEZONE_ID),
     browserColorScheme: optionalEnumValue(
@@ -300,4 +317,71 @@ function browserViewport(
     throw new Error('Invalid BROWSER_VIEWPORT: width must be 640..3840 and height 480..2160');
   }
   return { width, height };
+}
+
+const ALLOWED_SPOOFING_DOMAINS = new Set(['font', 'audio', 'canvas', 'clientrects', 'gpu']);
+
+function loadBrowserEngineConfig(): {
+  browserEngine: 'chrome' | 'fingerprint-chromium' | 'morelogin' | 'adspower';
+  browserExecutablePath?: string;
+  browserFingerprintDisableSpoofing?: string;
+  browserUseXvfb: boolean;
+  moreLoginApiUrl: string;
+  moreLoginApiToken?: string;
+  moreLoginOsType: 'windows' | 'macos' | 'linux';
+  adsPowerApiUrl: string;
+  adsPowerApiKey?: string;
+  adsPowerGroupId: string;
+} {
+  const browserEngine = enumValue(
+    optionalString(process.env.BROWSER_ENGINE),
+    ['chrome', 'fingerprint-chromium', 'morelogin', 'adspower'] as const,
+    'chrome',
+  );
+  const browserExecutablePath = optionalString(process.env.BROWSER_EXECUTABLE_PATH);
+  if (browserEngine === 'fingerprint-chromium' && !browserExecutablePath) {
+    throw new Error('BROWSER_EXECUTABLE_PATH is required when BROWSER_ENGINE=fingerprint-chromium');
+  }
+  const rawDisableSpoofing = optionalString(process.env.BROWSER_FINGERPRINT_DISABLE_SPOOFING);
+  let browserFingerprintDisableSpoofing: string | undefined;
+  if (rawDisableSpoofing) {
+    const tokens = rawDisableSpoofing.split(',').map((token) => token.trim().toLowerCase()).filter(Boolean);
+    for (const token of tokens) {
+      if (!ALLOWED_SPOOFING_DOMAINS.has(token)) {
+        throw new Error(`Invalid BROWSER_FINGERPRINT_DISABLE_SPOOFING token: ${token}`);
+      }
+    }
+    browserFingerprintDisableSpoofing = [...new Set(tokens)].join(',');
+  }
+  const browserUseXvfb = booleanValue(optionalString(process.env.BROWSER_USE_XVFB), false);
+  const moreLoginApiUrl = anticaptchaEndpoint(
+    process.env.MORELOGIN_API_URL,
+    'http://127.0.0.1:40000',
+    'MORELOGIN_API_URL',
+  );
+  const moreLoginApiToken = optionalString(process.env.MORELOGIN_API_TOKEN);
+  const moreLoginOsType = enumValue(
+    optionalString(process.env.MORELOGIN_OS_TYPE),
+    ['windows', 'macos', 'linux'] as const,
+    'windows',
+  );
+  const adsPowerApiUrl = anticaptchaEndpoint(
+    process.env.ADSPOWER_API_URL,
+    'http://127.0.0.1:50325',
+    'ADSPOWER_API_URL',
+  );
+  const adsPowerApiKey = optionalString(process.env.ADSPOWER_API_KEY);
+  const adsPowerGroupId = optionalString(process.env.ADSPOWER_GROUP_ID) ?? '0';
+  return {
+    browserEngine,
+    browserExecutablePath,
+    browserFingerprintDisableSpoofing,
+    browserUseXvfb,
+    moreLoginApiUrl,
+    moreLoginApiToken,
+    moreLoginOsType,
+    adsPowerApiUrl,
+    adsPowerApiKey,
+    adsPowerGroupId,
+  };
 }

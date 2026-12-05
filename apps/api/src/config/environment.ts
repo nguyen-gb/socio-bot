@@ -21,6 +21,10 @@ export interface ApiEnvironment {
   redisUrl: string;
   trustProxyHops: number;
   allowPrivateProxyHosts: boolean;
+  browserEngine: string;
+  moreLoginApiUrl: string;
+  moreLoginApiToken?: string;
+  moreLoginOsType: 'windows' | 'macos' | 'linux';
 }
 
 export function loadEnvironment(): ApiEnvironment {
@@ -103,7 +107,18 @@ export function loadEnvironment(): ApiEnvironment {
       false,
       'ALLOW_PRIVATE_PROXY_HOSTS',
     ),
+    browserEngine: process.env.BROWSER_ENGINE?.trim() || 'chrome',
+    moreLoginApiUrl: (process.env.MORELOGIN_API_URL?.trim() || 'http://127.0.0.1:40000').replace(/\/+$/, ''),
+    moreLoginApiToken: process.env.MORELOGIN_API_TOKEN?.trim() || undefined,
+    moreLoginOsType: parseOsType(process.env.MORELOGIN_OS_TYPE),
   };
+}
+
+function parseOsType(value: string | undefined): 'windows' | 'macos' | 'linux' {
+  const normalized = value?.trim();
+  if (!normalized || normalized === 'windows') return 'windows';
+  if (normalized === 'macos' || normalized === 'linux') return normalized;
+  throw new Error(`MORELOGIN_OS_TYPE must be windows, macos, or linux, received ${normalized}`);
 }
 
 function parseNonNegativeInteger(

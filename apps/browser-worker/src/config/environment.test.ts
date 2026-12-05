@@ -8,6 +8,16 @@ const requiredKeys = [
   'PROFILE_ENCRYPTION_KEY',
   'BROWSER_HEADLESS',
   'BROWSER_CHANNEL',
+  'BROWSER_ENGINE',
+  'BROWSER_EXECUTABLE_PATH',
+  'BROWSER_FINGERPRINT_DISABLE_SPOOFING',
+  'BROWSER_USE_XVFB',
+  'MORELOGIN_API_URL',
+  'MORELOGIN_API_TOKEN',
+  'MORELOGIN_OS_TYPE',
+  'ADSPOWER_API_URL',
+  'ADSPOWER_API_KEY',
+  'ADSPOWER_GROUP_ID',
   'BROWSER_COLOR_SCHEME',
   'BROWSER_FINGERPRINT_EMULATION',
   'BROWSER_TASK_TIMEOUT_MS',
@@ -47,6 +57,68 @@ test('browser mode follows the environment default and accepts an explicit overr
     process.env.BROWSER_COLOR_SCHEME = 'unsupported';
     assert.throws(() => loadEnvironment(), /Expected one of light, dark, no-preference/);
     delete process.env.BROWSER_COLOR_SCHEME;
+
+    delete process.env.BROWSER_ENGINE;
+    delete process.env.BROWSER_EXECUTABLE_PATH;
+    delete process.env.BROWSER_FINGERPRINT_DISABLE_SPOOFING;
+    assert.equal(loadEnvironment().browserEngine, 'chrome');
+
+    process.env.BROWSER_ENGINE = 'fingerprint-chromium';
+    assert.throws(() => loadEnvironment(), /BROWSER_EXECUTABLE_PATH is required/);
+    process.env.BROWSER_EXECUTABLE_PATH = 'D:\\bin\\chrome.exe';
+    process.env.BROWSER_FINGERPRINT_DISABLE_SPOOFING = 'gpu, font, gpu';
+    const fpEnv = loadEnvironment();
+    assert.equal(fpEnv.browserEngine, 'fingerprint-chromium');
+    assert.equal(fpEnv.browserExecutablePath, 'D:\\bin\\chrome.exe');
+    assert.equal(fpEnv.browserFingerprintDisableSpoofing, 'gpu,font');
+
+    process.env.BROWSER_FINGERPRINT_DISABLE_SPOOFING = 'invalid-token';
+    assert.throws(() => loadEnvironment(), /Invalid BROWSER_FINGERPRINT_DISABLE_SPOOFING/);
+    delete process.env.BROWSER_ENGINE;
+    delete process.env.BROWSER_EXECUTABLE_PATH;
+    delete process.env.BROWSER_FINGERPRINT_DISABLE_SPOOFING;
+
+    delete process.env.BROWSER_HEADLESS;
+    delete process.env.BROWSER_USE_XVFB;
+    process.env.NODE_ENV = 'production';
+    process.env.BROWSER_ENGINE = 'morelogin';
+    process.env.MORELOGIN_API_URL = 'http://host.docker.internal:40000/';
+    process.env.MORELOGIN_API_TOKEN = 'ml-token';
+    process.env.MORELOGIN_OS_TYPE = 'linux';
+    const mlEnv = loadEnvironment();
+    assert.equal(mlEnv.browserEngine, 'morelogin');
+    assert.equal(mlEnv.browserHeadless, false);
+    assert.equal(mlEnv.moreLoginApiUrl, 'http://host.docker.internal:40000');
+    assert.equal(mlEnv.moreLoginApiToken, 'ml-token');
+    assert.equal(mlEnv.moreLoginOsType, 'linux');
+
+    process.env.BROWSER_ENGINE = 'adspower';
+    process.env.ADSPOWER_API_URL = 'http://127.0.0.1:50325';
+    process.env.ADSPOWER_API_KEY = 'ap-key';
+    process.env.ADSPOWER_GROUP_ID = '99';
+    const apEnv = loadEnvironment();
+    assert.equal(apEnv.browserEngine, 'adspower');
+    assert.equal(apEnv.browserHeadless, false);
+    assert.equal(apEnv.adsPowerApiUrl, 'http://127.0.0.1:50325');
+    assert.equal(apEnv.adsPowerApiKey, 'ap-key');
+    assert.equal(apEnv.adsPowerGroupId, '99');
+
+    process.env.BROWSER_ENGINE = 'chrome';
+    process.env.BROWSER_USE_XVFB = 'true';
+    assert.equal(loadEnvironment().browserHeadless, false);
+    process.env.BROWSER_USE_XVFB = 'false';
+    assert.equal(loadEnvironment().browserHeadless, true);
+
+    process.env.MORELOGIN_API_URL = 'ftp://invalid';
+    assert.throws(() => loadEnvironment(), /MORELOGIN_API_URL must use http or https/);
+    delete process.env.MORELOGIN_API_URL;
+    delete process.env.MORELOGIN_API_TOKEN;
+    delete process.env.MORELOGIN_OS_TYPE;
+    delete process.env.ADSPOWER_API_URL;
+    delete process.env.ADSPOWER_API_KEY;
+    delete process.env.ADSPOWER_GROUP_ID;
+    delete process.env.BROWSER_ENGINE;
+    delete process.env.BROWSER_USE_XVFB;
 
     delete process.env.BROWSER_FINGERPRINT_EMULATION;
     assert.equal(loadEnvironment().browserFingerprintEmulation, false);

@@ -60,7 +60,7 @@ export function RemoteImageUpload({ chooser, send, onCancel, container }: {
   };
 
   return <Modal open title="Chọn ảnh hoặc video từ máy của bạn" getContainer={container} onCancel={onCancel}
-    maskClosable={false} footer={<Space>
+    mask={{ closable: false }} footer={<Space>
       <Button onClick={onCancel}>Hủy</Button>
       <Button type="primary" loading={busy} disabled={!files.length} onClick={() => void upload()}>
         {busy ? 'Đang upload…' : 'Upload'}

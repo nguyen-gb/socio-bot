@@ -9,7 +9,7 @@ import {
   type ActiveProxyRelay,
   type RuntimeProxy,
 } from '@socio/browser-runtime';
-import { chromium } from 'playwright';
+import { chromium, type Browser, type BrowserContext } from 'playwright';
 import { PrismaService } from '../database/prisma.service';
 import { SecretsService } from '../secrets/secrets.service';
 
@@ -40,7 +40,8 @@ export class ProxyCheckActivities {
     };
 
     const startedAt = Date.now();
-    let browser;
+    let browser: Browser | undefined;
+    let context: BrowserContext | undefined;
     let relay: ActiveProxyRelay | undefined;
     try {
       relay = await createProxyRelay(runtimeProxy);
@@ -51,7 +52,8 @@ export class ProxyCheckActivities {
         args: buildProxyLaunchArgs(effectiveProxy),
         proxy: effectiveProxy,
       });
-      const page = await browser.newPage();
+      context = await browser.newContext();
+      const page = await context.newPage();
       await page.goto('https://www.facebook.com/robots.txt', {
         waitUntil: 'load',
         timeout: 25_000,
@@ -93,7 +95,8 @@ export class ProxyCheckActivities {
         error: normalizeProxyError(error),
       };
     } finally {
-      await browser?.close();
+      await context?.close().catch(() => undefined);
+      await browser?.close().catch(() => undefined);
       await relay?.close().catch(() => undefined);
     }
   }

@@ -15,7 +15,9 @@
     "check": "corepack pnpm typecheck && corepack pnpm test",
     "db:generate": "corepack pnpm --filter @socio/database prisma:generate",
     "db:migrate": "corepack pnpm --filter @socio/database prisma:migrate",
-    "db:studio": "corepack pnpm --filter @socio/database prisma:studio"
+    "db:studio": "corepack pnpm --filter @socio/database prisma:studio",
+    "browser:install-fingerprint": "node scripts/install-fingerprint-chromium.mjs",
+    "browser:smoke-provider": "node scripts/provider-smoke.mjs"
   },
   "devDependencies": {
     "turbo": "2.10.12",

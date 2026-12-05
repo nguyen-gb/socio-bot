@@ -215,6 +215,7 @@ model BrowserProfile {
   accountId       String                 @unique @db.Uuid
   storageUri      String
   snapshotVersion Int                    @default(0)
+  fingerprintSeed Int?
   status          ProfileStatus          @default(CREATED)
   metadata        Json?
   createdAt       DateTime               @default(now())

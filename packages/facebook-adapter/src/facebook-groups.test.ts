@@ -321,6 +321,16 @@ for (const destination of ['https://www.facebook.com/groups/other/', 'https://ww
     // HTTP redirect chains bypass Playwright routing after their first request.
     const navigate = page.goto.bind(page);
     page.goto = (_input, options) => navigate(destination, options);
+    const ctx = page.context();
+    const createCdp = ctx.newCDPSession.bind(ctx);
+    ctx.newCDPSession = async (target) => {
+      const cdp = await createCdp(target);
+      const send = cdp.send.bind(cdp);
+      cdp.send = ((method: string, params?: Record<string, unknown>) =>
+        send(method as never, method === 'Page.navigate' ? { ...params, url: destination } as never : params as never)
+      ) as typeof cdp.send;
+      return cdp;
+    };
     let markers = 0;
     for (const action of ['join', 'post'] as const) {
       const session = { page, profileId: 'fixture', beforeExternalAction: async () => { markers++; } };

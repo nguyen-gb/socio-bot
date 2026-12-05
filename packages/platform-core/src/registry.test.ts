@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { BrowserPage, PlatformAdapter } from './index';
-import { gotoPlatformPage, PlatformAdapterRegistry, waitForPlatformPageReady } from './index';
+import { gotoPlatformPage, hasPlatformErrorSurface, PlatformAdapterRegistry, waitForPlatformPageReady } from './index';
 
 const adapter: PlatformAdapter = {
   platform: 'X',
@@ -207,4 +207,101 @@ test('reloads a failed target once before surfacing the navigation error', async
 
   await assert.rejects(() => gotoPlatformPage(page, target), /ERR_HTTP_RESPONSE_CODE_FAILURE/);
   assert.equal(reloads, 1);
+});
+
+test('gotoPlatformPage uses typed CDP Page.navigate and detaches session for Facebook when available', async () => {
+  const facebookUrl = 'https://www.facebook.com/groups/123/';
+  let currentUrl = 'about:blank';
+  let gotoCalls = 0;
+  let detached = 0;
+  const cdpCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+  const page: BrowserPage = {
+    url: () => currentUrl,
+    title: async () => 'Facebook',
+    goto: async () => { gotoCalls += 1; },
+    waitForLoadState: async () => undefined,
+    waitForTimeout: async () => undefined,
+    context: () => ({
+      newCDPSession: async () => ({
+        send: async (method: string, params?: Record<string, unknown>) => {
+          cdpCalls.push({ method, params });
+          if (method === 'Page.navigate' && typeof params?.url === 'string') {
+            currentUrl = params.url;
+          }
+          return { frameId: 'frame-1', loaderId: 'loader-1' };
+        },
+        detach: async () => { detached += 1; },
+      }),
+    }),
+    locator: () => ({ count: async () => 0 }),
+  };
+
+  await gotoPlatformPage(page, facebookUrl);
+
+  assert.equal(gotoCalls, 0);
+  assert.equal(detached, 1);
+  assert.equal(currentUrl, facebookUrl);
+  assert.deepEqual(cdpCalls, [
+    { method: 'Page.navigate', params: { url: facebookUrl, transitionType: 'typed' } },
+  ]);
+});
+
+test('hasPlatformErrorSurface detects Vietnamese Chrome HTTP 403 copy', async () => {
+  const page: BrowserPage = {
+    url: () => 'https://www.facebook.com/',
+    title: async () => 'www.facebook.com',
+    goto: async () => undefined,
+    evaluate: async <T, A = unknown>(fn: string | ((arg?: A) => T), arg?: A): Promise<T> => {
+      const prevDocument = (globalThis as { document?: unknown }).document;
+      (globalThis as { document?: unknown }).document = {
+        title: 'www.facebook.com',
+        body: { innerText: 'Quyền truy cập www.facebook.com bị từ chối\nBạn không có quyền xem trang này' },
+      };
+      try {
+        return (typeof fn === 'function' ? fn(arg) : false) as T;
+      } finally {
+        if (prevDocument === undefined) delete (globalThis as { document?: unknown }).document;
+        else (globalThis as { document?: unknown }).document = prevDocument;
+      }
+    },
+    locator: () => ({ count: async () => 0 }),
+  };
+
+  assert.equal(await hasPlatformErrorSurface(page), true);
+});
+
+test('gotoPlatformPage recovers via page.reload when #reload-button is absent after 403', async () => {
+  const target = 'https://www.facebook.com/groups/456/';
+  let currentUrl = 'about:blank';
+  let reloadCalls = 0;
+  let denied = false;
+  const page: BrowserPage = {
+    url: () => currentUrl,
+    title: async () => denied ? 'HTTP ERROR 403' : 'Facebook Group',
+    goto: async () => { throw new Error('page.goto should not run when CDP is available'); },
+    reload: async () => {
+      reloadCalls += 1;
+      denied = false;
+      currentUrl = target;
+    },
+    waitForLoadState: async () => undefined,
+    waitForTimeout: async () => undefined,
+    evaluate: async () => denied as never,
+    context: () => ({
+      newCDPSession: async () => ({
+        send: async () => {
+          currentUrl = 'chrome-error://chromewebdata/';
+          denied = true;
+          return { errorText: 'net::ERR_HTTP_RESPONSE_CODE_FAILURE' };
+        },
+        detach: async () => undefined,
+      }),
+    }),
+    locator: () => ({ count: async () => 0 }),
+  };
+
+  await gotoPlatformPage(page, target);
+
+  assert.equal(reloadCalls, 1);
+  assert.equal(currentUrl, target);
 });
