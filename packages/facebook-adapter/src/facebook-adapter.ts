@@ -6,7 +6,7 @@ import {
   type PlatformSession,
   UnsupportedPlatformActionError,
 } from '@socio/platform-core';
-import { FacebookGroupsAutomation } from './facebook-groups';
+import { FacebookGroupsAutomation, type FacebookPostGroupOutcome, type FacebookPostGroupTarget } from './facebook-groups';
 import { FacebookMessagesAutomation } from './facebook-messages';
 import { FacebookCommentsAutomation } from './facebook-comments';
 
@@ -36,10 +36,17 @@ export class FacebookAdapter implements PlatformAdapter {
         return executeFacebookOnce(session, 'JOIN', normalizeFacebookGroupUrl(action.payload.groupUrl),
           () => new FacebookGroupsAutomation().join(session, action.payload.groupUrl),
           { groupUrl: normalizeFacebookGroupUrl(action.payload.groupUrl), membershipStatus: 'SKIPPED_DUPLICATE' });
-      case 'POST_FACEBOOK_GROUP':
-        return executeFacebookOnce(session, 'POST', facebookPostTargetKey(action.payload.groupUrl, action.payload.text),
-          () => new FacebookGroupsAutomation().post(session, action.payload.groupUrl, action.payload.text, action.payload.mediaAssetIds),
-          { groupUrl: normalizeFacebookGroupUrl(action.payload.groupUrl), publicationStatus: 'SKIPPED_DUPLICATE' });
+      case 'POST_FACEBOOK_GROUP': {
+        const additionalGroups = action.payload.additionalGroups ?? [];
+        if (!additionalGroups.length) {
+          return executeFacebookOnce(session, 'POST', facebookPostTargetKey(action.payload.groupUrl, action.payload.text),
+            () => new FacebookGroupsAutomation().post(session, action.payload.groupUrl, action.payload.text, action.payload.mediaAssetIds, {
+              groupName: action.payload.groupName,
+            }),
+            { groupUrl: normalizeFacebookGroupUrl(action.payload.groupUrl), publicationStatus: 'SKIPPED_DUPLICATE' });
+        }
+        return executeFacebookMultiGroupPost(session, action.payload);
+      }
       case 'MESSAGE_FACEBOOK_RECIPIENT':
         return action.payload.profileUrl
           ? executeFacebookOnce(session, 'MESSAGE', normalizeFacebookProfileUrl(action.payload.profileUrl),
@@ -135,4 +142,121 @@ function facebookResultMayHaveSideEffect(result: ActionResult): boolean {
     || result.data?.publicationStatus === 'UNKNOWN'
     || result.data?.replyStatus === 'UNKNOWN'
     || (typeof result.data?.repliesSent === 'number' && result.data.repliesSent > 0);
+}
+
+async function executeFacebookMultiGroupPost(
+  session: PlatformSession,
+  payload: {
+    groupUrl: string;
+    groupName?: string;
+    additionalGroups?: Array<{ groupUrl: string; groupName?: string }>;
+    text: string;
+    mediaAssetIds: string[];
+    intervalSeconds?: number;
+    intervalMinSeconds?: number;
+    intervalMaxSeconds?: number;
+  },
+): Promise<ActionResult> {
+  const seen = new Set<string>();
+  const allTargets: FacebookPostGroupTarget[] = [];
+  for (const candidate of [{ groupUrl: payload.groupUrl, groupName: payload.groupName }, ...(payload.additionalGroups ?? [])]) {
+    const normalizedUrl = normalizeFacebookGroupUrl(candidate.groupUrl);
+    if (seen.has(normalizedUrl)) continue;
+    seen.add(normalizedUrl);
+    const groupName = candidate.groupName?.trim();
+    allTargets.push({ groupUrl: normalizedUrl, ...(groupName ? { groupName } : {}) });
+  }
+
+  const skippedByUrl = new Map<string, FacebookPostGroupOutcome>();
+  const reservedTargets: Array<FacebookPostGroupTarget & { targetKey: string }> = [];
+  for (const target of allTargets) {
+    const targetKey = facebookPostTargetKey(target.groupUrl, payload.text);
+    if (await session.reserveFacebookTarget?.({ action: 'POST', targetKey }) === false) {
+      skippedByUrl.set(target.groupUrl, {
+        ...target,
+        publicationStatus: 'SKIPPED_DUPLICATE',
+        sideEffectStarted: false,
+      });
+    } else {
+      reservedTargets.push({ ...target, targetKey });
+    }
+  }
+
+  if (!reservedTargets.length) {
+    const skippedOutcomes = allTargets.map(target => skippedByUrl.get(target.groupUrl)!);
+    return {
+      ok: true,
+      data: {
+        groupUrl: allTargets[0]!.groupUrl,
+        publicationStatus: 'SKIPPED_DUPLICATE',
+        deduplicated: true,
+        actionStatus: 'SKIPPED',
+        groupsRequested: allTargets.length,
+        groupsPosted: 0,
+        crossPostedCount: 0,
+        groups: skippedOutcomes,
+      },
+    };
+  }
+
+  const activePrimary = reservedTargets[0]!;
+  const activeAdditional = reservedTargets.slice(1).map(({ groupUrl, groupName }) => ({
+    groupUrl,
+    ...(groupName ? { groupName } : {}),
+  }));
+  const result = await new FacebookGroupsAutomation().post(
+    session,
+    activePrimary.groupUrl,
+    payload.text,
+    payload.mediaAssetIds,
+    {
+      groupName: activePrimary.groupName,
+      additionalGroups: activeAdditional,
+      intervalSeconds: payload.intervalSeconds,
+      intervalMinSeconds: payload.intervalMinSeconds,
+      intervalMaxSeconds: payload.intervalMaxSeconds,
+    },
+  );
+
+  const rawOutcomes = Array.isArray(result.data?.groups)
+    ? (result.data.groups as FacebookPostGroupOutcome[])
+    : [{
+      ...activePrimary,
+      publicationStatus: (typeof result.data?.publicationStatus === 'string'
+        ? result.data.publicationStatus
+        : result.ok ? 'PUBLISHED' : 'FAILED') as FacebookPostGroupOutcome['publicationStatus'],
+      postUrl: typeof result.data?.postUrl === 'string' ? result.data.postUrl : undefined,
+      crossPosted: false,
+      sideEffectStarted: result.data?.sideEffectStarted === true || result.ok,
+      ...(typeof result.data?.reason === 'string' ? { reason: result.data.reason } : {}),
+    }];
+
+  const executedByUrl = new Map<string, FacebookPostGroupOutcome>();
+  for (const outcome of rawOutcomes) {
+    executedByUrl.set(normalizeFacebookGroupUrl(outcome.groupUrl), outcome);
+  }
+
+  for (const reserved of reservedTargets) {
+    const outcome = executedByUrl.get(reserved.groupUrl);
+    if (outcome?.publicationStatus === 'PUBLISHED' || outcome?.publicationStatus === 'PENDING_APPROVAL') {
+      await session.completeFacebookTarget?.({ action: 'POST', targetKey: reserved.targetKey });
+    } else if (outcome ? outcome.sideEffectStarted !== true && outcome.publicationStatus !== 'UNKNOWN' : !facebookResultMayHaveSideEffect(result)) {
+      await session.releaseFacebookTarget?.({ action: 'POST', targetKey: reserved.targetKey });
+    }
+  }
+
+  const mergedOutcomes = allTargets.map(target => skippedByUrl.get(target.groupUrl) ?? executedByUrl.get(target.groupUrl) ?? {
+    ...target,
+    publicationStatus: 'FAILED' as const,
+    sideEffectStarted: false,
+  });
+
+  return {
+    ...result,
+    data: {
+      ...(result.data ?? {}),
+      groupsRequested: allTargets.length,
+      groups: mergedOutcomes,
+    },
+  };
 }

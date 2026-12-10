@@ -43,6 +43,52 @@ export function joinGroupOptions(groups: JoinSourceGroup[], sourceIds: string[])
     .sort((a, b) => a.label.localeCompare(b.label, 'vi'));
 }
 
+export const JOIN_GROUPS_MAX = 100;
+
+export interface JoinGroupChunk {
+  index: number;
+  start: number;
+  end: number;
+  label: string;
+  urls: string[];
+}
+
+export function joinGroupChunks(
+  options: ReadonlyArray<{ value: string }>,
+  chunkSize = JOIN_GROUPS_MAX,
+): JoinGroupChunk[] {
+  if (!options.length || chunkSize < 1) return [];
+  const chunks: JoinGroupChunk[] = [];
+  for (let offset = 0; offset < options.length; offset += chunkSize) {
+    const slice = options.slice(offset, offset + chunkSize);
+    const index = chunks.length + 1;
+    const start = offset + 1;
+    const end = offset + slice.length;
+    chunks.push({
+      index,
+      start,
+      end,
+      label: `Phần ${index} (${start}–${end})`,
+      urls: slice.map(option => option.value),
+    });
+  }
+  return chunks;
+}
+
+export function matchingJoinGroupChunkIndex(
+  selectedUrls: readonly string[] | undefined,
+  chunks: readonly JoinGroupChunk[],
+): number | undefined {
+  if (!selectedUrls?.length) return undefined;
+  const selected = new Set(selectedUrls);
+  for (const chunk of chunks) {
+    if (selected.size === chunk.urls.length && chunk.urls.every(url => selected.has(url))) {
+      return chunk.index;
+    }
+  }
+  return undefined;
+}
+
 export function resolveJoinGroupUrls(values: JoinGroupValues, groups: JoinSourceGroup[]): string[] {
   let urls: string[];
   if (values.joinSource === 'SYNCED') {
@@ -54,6 +100,6 @@ export function resolveJoinGroupUrls(values: JoinGroupValues, groups: JoinSource
     urls = [...new Set((values.groupUrls ?? '').split(/\r?\n/).map(url => url.trim()).filter(Boolean).map(canonicalUrl))];
   }
   if (!urls.length) throw new Error('Chọn hoặc nhập ít nhất một nhóm.');
-  if (urls.length > 100) throw new Error('Mỗi campaign tối đa 100 nhóm. Hãy chọn bớt hoặc chia thành nhiều campaign.');
+  if (urls.length > JOIN_GROUPS_MAX) throw new Error(`Mỗi campaign tối đa ${JOIN_GROUPS_MAX} nhóm. Hãy chọn bớt hoặc chia thành nhiều campaign.`);
   return urls;
 }

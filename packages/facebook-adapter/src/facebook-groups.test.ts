@@ -3,6 +3,7 @@ import test from 'node:test';
 import { chromium, type Page } from 'playwright';
 import { normalizeFacebookGroupUrl, joinFacebookGroupsSchema, postFacebookGroupsSchema } from '@socio/contracts';
 import { FacebookGroupsAutomation } from './facebook-groups';
+import { readPostConfirmation } from './facebook-post-confirmation';
 
 const url = 'https://www.facebook.com/groups/123456/';
 const automation = new FacebookGroupsAutomation();
@@ -395,3 +396,478 @@ for (const change of ['target', 'editor', 'disabled', 'captcha']) test(`post rec
   assert.equal(result.ok, false);
   assert.equal(await page.evaluate('window.submitted'), undefined);
 }));
+
+test('feed post mentioning temporary blocks does not trigger false accountChallenged during join', async () => {
+  const feedWarningHtml = `
+    <article role="article">
+      <div><p>Warning: You're temporarily blocked or Bạn tạm thời bị chặn and We limit how often if you spam.</p></div>
+    </article>
+    <button onclick="window.clicks=(window.clicks||0)+1;this.textContent='Joined'">Join group</button>
+  `;
+  await fixture(feedWarningHtml, async page => {
+    const result = await quick.join({ page, profileId: 'fixture' }, url);
+    assert.equal(result.ok, true);
+    assert.equal(result.data?.accountChallenged, undefined);
+    assert.equal(result.data?.membershipStatus, 'JOINED');
+    assert.equal(await page.evaluate('window.clicks'), 1);
+  });
+});
+
+test('join evaluates large group DOM quickly without per-locator IPC bottlenecks', async () => {
+  const nav = `<nav role="navigation">${Array.from({ length: 80 }, (_, i) => `<div><a href="/g/${i}"><span>Nav ${i}</span></a><div role="button">Btn ${i}</div></div>`).join('')}</nav>`;
+  const header = `<div>${Array.from({ length: 200 }, (_, i) => `<div><span>Meta ${i}</span><div role="button">Action ${i}</div></div>`).join('')}<h1>Large Group</h1><button onclick="window.clicks=(window.clicks||0)+1;this.textContent='Joined'">Join group</button></div>`;
+  const articles = Array.from({ length: 40 }, (_, i) =>
+    `<div role="article">${Array.from({ length: 20 }, (_, j) =>
+      `<div><span>Post ${i} item ${j}</span><div role="button">Like</div><div role="button">Comment</div></div>`
+    ).join('')}</div>`
+  ).join('');
+  await fixture(`${nav}${header}<div>${articles}</div>`, async page => {
+    const startedAt = Date.now();
+    const result = await quick.join({ page, profileId: 'fixture' }, url);
+    const elapsedMs = Date.now() - startedAt;
+    assert.equal(result.ok, true);
+    assert.equal(result.data?.membershipStatus, 'JOINED');
+    assert.equal(await page.evaluate('window.clicks'), 1);
+    assert.ok(elapsedMs < 3000, `Expected fast join under 3000ms, got ${elapsedMs}ms`);
+  });
+});
+
+test('live case 1: instant join with auto-expanded Related groups injecting extra Join Group buttons', async () => fixture(`
+  <h1>Hội Tarot Việt Nam</h1>
+  <button id="join" aria-label="Join Group" onclick="
+    window.clicks=(window.clicks||0)+1;
+    this.textContent='Joined';
+    this.setAttribute('aria-label','Joined');
+    document.querySelector('#related').hidden=false;
+  ">Join Group</button>
+  <section id="related" hidden>
+    <h2>Related groups</h2>
+    <button aria-label="Join Group">Join Group</button>
+    <button aria-label="Join Group">Join Group</button>
+    <button aria-label="Join Group">Join Group</button>
+    <button aria-label="Join Group">Join Group</button>
+  </section>
+`, async page => {
+  const result = await quick.join({ page, profileId: 'fixture' }, url);
+  assert.equal(result.ok, true);
+  assert.equal(result.data?.membershipStatus, 'JOINED');
+  assert.equal(await page.evaluate('window.clicks'), 1);
+}));
+
+test('live case 2: private group goes directly to Cancel Request and pending notice', async () => fixture(`
+  <h1>Tarot Online ♥️</h1>
+  <button aria-label="Join Group" onclick="
+    window.clicks=(window.clicks||0)+1;
+    this.textContent='Cancel Request';
+    this.setAttribute('aria-label','Cancel Request');
+    document.querySelector('#notice').hidden=false;
+  ">Join Group</button>
+  <div id="notice" hidden>Your membership is pending. You'll be notified if your request to join has been approved.</div>
+`, async page => {
+  const result = await quick.join({ page, profileId: 'fixture' }, url);
+  assert.equal(result.ok, true);
+  assert.equal(result.data?.membershipStatus, 'PENDING');
+  assert.equal(await page.evaluate('window.clicks'), 1);
+}));
+
+test('live case 3: public group with post-join Participant questions modal dismisses without submitting and confirms JOINED', async () => fixture(`
+  <h1>Beautiful Arizona Sunsets</h1>
+  <button id="join" aria-label="Join Group" onclick="
+    window.clicks=(window.clicks||0)+1;
+    this.textContent='Joined';
+    this.setAttribute('aria-label','Joined');
+    const pq=document.querySelector('#pq');
+    document.body.append(pq);
+    document.querySelector('main').hidden=true;
+    pq.hidden=false;
+  ">Join Group</button>
+  <div id="pq" role="dialog" hidden>
+    <h2>Participant questions</h2>
+    <p>You're now a member of this public group. Get started by submitting a request to participate</p>
+    <button aria-label="Close" onclick="document.querySelector('#pq').hidden=true;document.querySelector('main').hidden=false"></button>
+    <button aria-label="Not Now" onclick="document.querySelector('#pq').hidden=true;document.querySelector('main').hidden=false">Not Now</button>
+    <button aria-label="Submit" disabled onclick="window.submitted=true">Submit</button>
+  </div>
+`, async page => {
+  const result = await quick.join({ page, profileId: 'fixture' }, url);
+  assert.equal(result.ok, true);
+  assert.equal(result.data?.membershipStatus, 'JOINED');
+  assert.equal(await page.evaluate('window.clicks'), 1);
+  assert.equal(await page.evaluate('window.submitted'), undefined);
+}));
+
+test('live case 4: private group Answer questions modal closes via Exit without answering and confirms PENDING', async () => fixture(`
+  <h1>GIẢI ĐÁP VỀ TÂM LINH</h1>
+  <button id="join" aria-label="Join Group" onclick="
+    window.clicks=(window.clicks||0)+1;
+    this.textContent='Cancel Request';
+    this.setAttribute('aria-label','Cancel Request');
+    const aq=document.querySelector('#aq');
+    const exitConfirm=document.querySelector('#exitConfirm');
+    document.body.append(aq, exitConfirm);
+    document.querySelector('main').hidden=true;
+    aq.hidden=false;
+  ">Join Group</button>
+  <div id="banner" hidden>
+    <span>Your membership is pending. Answer a few questions to help the group admins review your request to join.</span>
+    <button aria-label="Answer questions">Answer questions</button>
+  </div>
+  <div id="aq" role="dialog" hidden>
+    <h2>Answer questions</h2>
+    <p>Your membership is pending approval. Answer these questions from the group admins.</p>
+    <button aria-label="Close" onclick="document.querySelector('#aq').hidden=true;document.querySelector('#exitConfirm').hidden=false"></button>
+    <button aria-label="Cancel">Cancel</button>
+    <button aria-label="Submit" disabled onclick="window.submitted=true">Submit</button>
+  </div>
+  <div id="exitConfirm" role="dialog" hidden>
+    <h2>Exit without answering?</h2>
+    <p>Answering these questions will help the admins review your pending membership.</p>
+    <button aria-label="Answer questions">Answer questions</button>
+    <button aria-label="Exit" onclick="document.querySelector('#exitConfirm').hidden=true;document.querySelector('main').hidden=false;document.querySelector('#banner').hidden=false">Exit</button>
+  </div>
+`, async page => {
+  const result = await quick.join({ page, profileId: 'fixture' }, url);
+  assert.equal(result.ok, true);
+  assert.equal(result.data?.membershipStatus, 'PENDING');
+  assert.equal(await page.evaluate('window.clicks'), 1);
+  assert.equal(await page.evaluate('window.submitted'), undefined);
+}));
+
+test('pre-expanded Related groups carousel before clicking does not block primary Join Group button', async () => fixture(`
+  <h1>Target Group</h1>
+  <button id="join" aria-label="Join Group" onclick="window.clicks=(window.clicks||0)+1;this.textContent='Joined';this.setAttribute('aria-label','Joined')">Join Group</button>
+  <section>
+    <h2>Related groups</h2>
+    <button aria-label="Join Group" onclick="window.wrongClick=true">Join Group</button>
+    <button aria-label="Join Group" onclick="window.wrongClick=true">Join Group</button>
+  </section>
+`, async page => {
+  const result = await quick.join({ page, profileId: 'fixture' }, url);
+  assert.equal(result.ok, true);
+  assert.equal(result.data?.membershipStatus, 'JOINED');
+  assert.equal(await page.evaluate('window.clicks'), 1);
+  assert.equal(await page.evaluate('window.wrongClick'), undefined);
+}));
+
+function multiGroupHtml(options: {
+  groupId: string;
+  hasAddGroups?: boolean;
+  viLocale?: boolean;
+  pickerGroups?: Array<{ name: string; meta?: string }>;
+  stripImagesOnAddGroups?: boolean;
+}) {
+  const hasAddGroups = options.hasAddGroups !== false;
+  const vi = options.viLocale === true;
+  const pickerGroups = options.pickerGroups ?? [];
+  return `
+    <button>Joined</button>
+    <button onclick="openComposer()">${vi ? 'Bạn viết gì...' : 'Write something...'}</button>
+    <div id="composer" role="dialog" hidden>
+      <button aria-label="Close composer dialogue" onclick="closeComposer()"></button>
+      <div role="button" aria-disabled="true">Private group</div>
+      ${hasAddGroups ? `<div id="add-groups-btn" role="button" tabindex="0" onclick="openPicker()"><span>${vi ? 'Thêm nhóm' : 'Add groups'}</span></div>` : ''}
+      <div role="textbox" contenteditable="true"></div>
+      <button id="photo-btn" onclick="document.querySelector('#file-input').click()">Photo/video</button>
+      <input id="file-input" type="file" accept="image/*" multiple hidden />
+      <button id="post-btn" onclick="submitPost()">${vi ? 'Đăng' : 'Post'}</button>
+    </div>
+    <div id="picker" role="dialog" hidden>
+      <div role="button" aria-label="${vi ? 'Quay lại' : 'Back'}" onclick="closePicker()">Back</div>
+      <h2>${vi ? 'Thêm nhóm' : 'Add groups'}</h2>
+      <div id="share-strip" hidden></div>
+      <input id="search-groups" role="combobox" type="search" aria-label="${vi ? 'Tìm kiếm nhóm' : 'Search groups'}" placeholder="${vi ? 'Tìm kiếm nhóm' : 'Search groups'}" oninput="renderRows()" />
+      <div id="picker-rows"></div>
+      <div id="done-btn" role="button" aria-label="${vi ? 'Xong' : 'Done'}" onclick="confirmPicker()">${vi ? 'Xong' : 'Done'}</div>
+    </div>
+    <script>
+      const allPickerGroups = ${JSON.stringify(pickerGroups)};
+      const selectedNames = new Set();
+      const stripOnSelect = ${JSON.stringify(Boolean(options.stripImagesOnAddGroups))};
+      window.openComposer = () => { document.querySelector('#composer').hidden = false; };
+      window.closeComposer = () => { document.querySelector('#composer').hidden = true; };
+      window.openPicker = () => {
+        document.querySelector('#composer').hidden = true;
+        document.querySelector('#picker').hidden = false;
+        window.renderRows();
+      };
+      window.closePicker = () => {
+        document.querySelector('#picker').hidden = true;
+        document.querySelector('#composer').hidden = false;
+      };
+      window.renderRows = () => {
+        const q = (document.querySelector('#search-groups').value || '').trim().toLowerCase();
+        const container = document.querySelector('#picker-rows');
+        container.innerHTML = '';
+        for (const g of allPickerGroups) {
+          if (q && !g.name.toLowerCase().includes(q)) continue;
+          const row = document.createElement('div');
+          row.setAttribute('role', 'button');
+          row.setAttribute('tabindex', '0');
+          const disabled = selectedNames.size >= 9 && !selectedNames.has(g.name);
+          if (disabled) row.setAttribute('aria-disabled', 'true');
+          const textDiv = document.createElement('div');
+          textDiv.innerText = g.name + '\\n' + (g.meta || '1K Members · 5 posts a day');
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.checked = selectedNames.has(g.name);
+          cb.setAttribute('aria-checked', String(cb.checked));
+          cb.disabled = disabled;
+          row.onclick = () => {
+            if (selectedNames.size >= 9 && !selectedNames.has(g.name)) return;
+            if (selectedNames.has(g.name)) selectedNames.delete(g.name);
+            else selectedNames.add(g.name);
+            window.renderRows();
+          };
+          row.append(textDiv, cb);
+          container.append(row);
+        }
+      };
+      window.confirmPicker = () => {
+        document.querySelector('#picker').hidden = true;
+        document.querySelector('#composer').hidden = false;
+        const btn = document.querySelector('#add-groups-btn');
+        if (btn) {
+          btn.textContent = selectedNames.size === 0
+            ? (${vi} ? 'Thêm nhóm' : 'Add groups')
+            : (${vi} ? selectedNames.size + ' nhóm' : selectedNames.size + (selectedNames.size === 1 ? ' group' : ' groups'));
+        }
+        if (selectedNames.size > 0) {
+          const p = document.querySelector('#photo-btn');
+          if (p) p.hidden = true;
+          if (stripOnSelect) {
+            for (const img of document.querySelectorAll('#composer img')) img.remove();
+          }
+        }
+      };
+      const fileInput = document.querySelector('#file-input');
+      fileInput.onchange = () => {
+        for (const f of fileInput.files) {
+          const img = document.createElement('img');
+          img.src = URL.createObjectURL(f);
+          img.width = 60;
+          img.height = 60;
+          document.querySelector('#composer').append(img);
+        }
+      };
+      window.submitPost = () => {
+        const text = document.querySelector('[role=textbox]').innerText;
+        document.querySelector('#composer').hidden = true;
+        const imgs = document.querySelectorAll('#composer img').length;
+        const payload = { groupId: ${JSON.stringify(options.groupId)}, selected: [...selectedNames], text, imgs };
+        fetch('/__record_submit', { method: 'POST', body: JSON.stringify(payload) });
+        if (imgs > 0) {
+          const params = new URLSearchParams({
+            fb_api_req_friendly_name: 'ComposerStoryCreateMutation',
+            variables: JSON.stringify({
+              input: {
+                audience: { to_id: ${JSON.stringify(options.groupId)} },
+                actor_id: 'fixture-user',
+                message: text ? { text } : null,
+                attachments: Array.from({ length: imgs }, (_, i) => ({ photo: { id: 'p-' + i } })),
+              },
+            }),
+          });
+          fetch('/api/graphql/', { method: 'POST', body: params.toString() });
+        }
+        const article = document.createElement('article');
+        article.setAttribute('role', 'article');
+        article.textContent = text;
+        const a = document.createElement('a');
+        a.href = '/groups/${options.groupId}/posts/999/';
+        a.textContent = 'View';
+        article.append(a);
+        document.body.append(article);
+      };
+    </script>
+  `;
+}
+
+async function runMultiGroupFixture(
+  groups: Array<{ groupUrl: string; groupName?: string }>,
+  setupHtml: (groupId: string) => string,
+  run: (args: { page: Page; navigatedUrls: string[]; submissions: Array<{ groupId: string; selected: string[]; text: string; imgs: number }> }) => Promise<void>,
+) {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const context = await browser.newContext();
+    await context.addCookies([{ name: 'c_user', value: 'fixture-user', domain: '.facebook.com', path: '/' }]);
+    const navigatedUrls: string[] = [];
+    const submissions: Array<{ groupId: string; selected: string[]; text: string; imgs: number }> = [];
+    await context.route('**/*', async route => {
+      const reqUrl = new URL(route.request().url());
+      if (reqUrl.pathname === '/__record_submit') {
+        submissions.push(JSON.parse(route.request().postData() ?? '{}'));
+        await route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
+        return;
+      }
+      if (reqUrl.pathname === '/api/graphql/') {
+        const params = new URLSearchParams(route.request().postData() ?? '');
+        const input = JSON.parse(params.get('variables') ?? '{}').input ?? {};
+        const groupId = String(input.audience?.to_id ?? '123456');
+        const msgText = input.message?.text ?? '';
+        const reply = JSON.parse(JSON.stringify(creationReply));
+        reply.data.story_create.story.to.id = groupId;
+        reply.data.story_create.story.url = `https://www.facebook.com/groups/${groupId}/permalink/999/`;
+        reply.data.story_create.group_feed_story_edge.node.post_id = '999';
+        reply.data.story_create.group_feed_story_edge.node.comet_sections.content.story.message = msgText ? { text: msgText } : null;
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(reply) });
+        return;
+      }
+      const match = /^\/groups\/([^/]+)\/$/.exec(reqUrl.pathname);
+      const groupId = match?.[1] ?? 'unknown';
+      navigatedUrls.push(route.request().url());
+      const body = `<title>Group ${groupId}</title><main role="main">${setupHtml(groupId)}</main>`;
+      await route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body });
+    });
+    const page = await context.newPage();
+    await run({ page, navigatedUrls, submissions });
+  } finally {
+    await browser.close();
+  }
+}
+
+test('multi-group post uses Add groups for 1+9 groups in a single submission and enforces max 9 cap', async () => {
+  const groups = Array.from({ length: 12 }, (_, idx) => ({
+    groupUrl: `https://www.facebook.com/groups/${100 + idx}/`,
+    groupName: `Group ${idx + 1}`,
+  }));
+  const pickerGroups = groups.slice(1).map(g => ({ name: g.groupName! }));
+  const fastMulti = new FacebookGroupsAutomation({ mainTimeoutMs: 800, controlTimeoutMs: 800, postConfirmationTimeoutMs: 1_000, addGroupsProbeTimeoutMs: 300, fallbackIntervalMs: 0 });
+  const progress: any[] = [];
+  await runMultiGroupFixture(groups, groupId => multiGroupHtml({ groupId, hasAddGroups: true, pickerGroups }), async ({ page, navigatedUrls, submissions }) => {
+    const result = await fastMulti.post({
+      page,
+      profileId: 'fixture',
+      recordActionProgress: async entry => { progress.push(entry); },
+    }, groups[0]!.groupUrl, 'Hello multi group', [], {
+      groupName: groups[0]!.groupName,
+      additionalGroups: groups.slice(1), // 11 passed; must cap to 9 additional (+1 primary = 10 total)
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.data?.crossPostSupported, true);
+    assert.equal(result.data?.groupsRequested, 10);
+    assert.equal(result.data?.groupsPosted, 10);
+    assert.equal(result.data?.crossPostedCount, 9);
+    assert.equal(navigatedUrls.length, 1);
+    assert.equal(submissions.length, 1);
+    assert.equal(submissions[0]!.selected.length, 9);
+    assert.equal(progress.length, 10);
+    const groupOutcomes = result.data?.groups as any[];
+    assert.equal(groupOutcomes[0].crossPosted, false);
+    assert.equal(groupOutcomes[0].postUrl, 'https://www.facebook.com/groups/100/posts/999/');
+    for (const added of groupOutcomes.slice(1)) {
+      assert.equal(added.crossPosted, true);
+      assert.equal(added.postUrl, undefined);
+    }
+  });
+});
+
+test('readPostConfirmation extracts per-group permalink for cross-posted groups only when present', () => {
+  const line1 = JSON.stringify(creationReply);
+  const line2 = JSON.stringify({
+    data: {
+      crosspost_stories: [
+        { url: 'https://www.facebook.com/groups/202/posts/555/?__cft__[0]=abc' },
+      ],
+    },
+  });
+  const confirmation = readPostConfirmation(
+    `for (;;);\n${line1}\n${line2}`,
+    url,
+    'Fixture post',
+    ['https://www.facebook.com/groups/202/', 'https://www.facebook.com/groups/203/'],
+  );
+  assert.equal(confirmation?.status, 'PUBLISHED');
+  assert.equal(confirmation?.postUrl, 'https://www.facebook.com/groups/123456/permalink/789/');
+  assert.deepEqual(confirmation?.additionalPostUrls, {
+    'https://www.facebook.com/groups/202/': 'https://www.facebook.com/groups/202/posts/555/',
+  });
+});
+
+test('multi-group post falls back sequentially when profile lacks Add groups feature', async () => {
+  const groups = [1, 2, 3].map(n => ({ groupUrl: `https://www.facebook.com/groups/${200 + n}/`, groupName: `G ${n}` }));
+  const fastMulti = new FacebookGroupsAutomation({ mainTimeoutMs: 800, controlTimeoutMs: 800, postConfirmationTimeoutMs: 1_000, addGroupsProbeTimeoutMs: 250, fallbackIntervalMs: 0 });
+  await runMultiGroupFixture(groups, groupId => multiGroupHtml({ groupId, hasAddGroups: false }), async ({ page, navigatedUrls, submissions }) => {
+    const result = await fastMulti.post({ page, profileId: 'fixture' }, groups[0]!.groupUrl, 'Fallback post', [], {
+      groupName: groups[0]!.groupName,
+      additionalGroups: groups.slice(1),
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.data?.crossPostSupported, false);
+    assert.equal(result.data?.groupsRequested, 3);
+    assert.equal(result.data?.groupsPosted, 3);
+    assert.equal(result.data?.crossPostedCount, 0);
+    assert.equal(navigatedUrls.length, 3);
+    assert.equal(submissions.length, 3);
+    assert.deepEqual((result.data?.groups as any[]).map(g => g.publicationStatus), ['PUBLISHED', 'PUBLISHED', 'PUBLISHED']);
+  });
+});
+
+test('multi-group post skips missing, unmatched, and ambiguous duplicate group names in picker and falls back by URL', async () => {
+  const groups = [
+    { groupUrl: 'https://www.facebook.com/groups/301/', groupName: 'Primary' },
+    { groupUrl: 'https://www.facebook.com/groups/302/', groupName: 'Unique Match' },
+    { groupUrl: 'https://www.facebook.com/groups/303/', groupName: 'Duplicate Name' },
+    { groupUrl: 'https://www.facebook.com/groups/304/', groupName: 'Not In Picker' },
+    { groupUrl: 'https://www.facebook.com/groups/305/' }, // unnamed
+  ];
+  const pickerGroups = [
+    { name: 'Unique Match' },
+    { name: 'Duplicate Name', meta: '100 Members' },
+    { name: 'Duplicate Name', meta: '200 Members' },
+  ];
+  const fastMulti = new FacebookGroupsAutomation({ mainTimeoutMs: 800, controlTimeoutMs: 800, postConfirmationTimeoutMs: 1_000, addGroupsProbeTimeoutMs: 300, fallbackIntervalMs: 0 });
+  await runMultiGroupFixture(groups, groupId => multiGroupHtml({ groupId, hasAddGroups: true, pickerGroups }), async ({ page, navigatedUrls, submissions }) => {
+    const result = await fastMulti.post({ page, profileId: 'fixture' }, groups[0]!.groupUrl, 'Mixed match post', [], {
+      groupName: groups[0]!.groupName,
+      additionalGroups: groups.slice(1),
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.data?.crossPostSupported, true);
+    assert.equal(result.data?.groupsRequested, 5);
+    assert.equal(result.data?.groupsPosted, 5);
+    assert.equal(result.data?.crossPostedCount, 1);
+    // 1st submission for Primary + Unique Match (group 301 & 302), plus 3 fallback submissions (303, 304, 305)
+    assert.equal(submissions.length, 4);
+    assert.deepEqual(submissions[0]!.selected, ['Unique Match']);
+    assert.equal(navigatedUrls.length, 4);
+  });
+});
+
+test('multi-group image post resets cleanly and falls back sequentially if Add groups strips attached images', async () => {
+  const groups = [1, 2].map(n => ({ groupUrl: `https://www.facebook.com/groups/${400 + n}/`, groupName: `Photo Group ${n}` }));
+  const fastMulti = new FacebookGroupsAutomation({ mainTimeoutMs: 800, controlTimeoutMs: 800, imageUploadTimeoutMs: 1_200, postConfirmationTimeoutMs: 1_000, addGroupsProbeTimeoutMs: 300, fallbackIntervalMs: 0 });
+  await runMultiGroupFixture(groups, groupId => multiGroupHtml({ groupId, hasAddGroups: true, pickerGroups: [{ name: 'Photo Group 2' }], stripImagesOnAddGroups: true }), async ({ page, submissions }) => {
+    const result = await fastMulti.post({
+      page,
+      profileId: 'fixture',
+      resolveMediaAssets: async () => [{ name: 'pic.png', mimeType: 'image/png', buffer: photoBytes }],
+    }, groups[0]!.groupUrl, 'Image cross-post fallback', ['asset-1'], {
+      groupName: groups[0]!.groupName,
+      additionalGroups: [groups[1]!],
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.data?.crossPostSupported, false);
+    assert.equal(result.data?.groupsPosted, 2);
+    assert.equal(submissions.length, 2);
+    // Both submissions retained the attached image; neither published without image!
+    assert.equal(submissions[0]!.imgs, 1);
+    assert.equal(submissions[1]!.imgs, 1);
+  });
+});
+
+test('multi-group post supports Vietnamese Add groups UI labels', async () => {
+  const groups = [1, 2, 3].map(n => ({ groupUrl: `https://www.facebook.com/groups/${500 + n}/`, groupName: `Nhóm Việt ${n}` }));
+  const fastMulti = new FacebookGroupsAutomation({ mainTimeoutMs: 800, controlTimeoutMs: 800, postConfirmationTimeoutMs: 1_000, addGroupsProbeTimeoutMs: 300, fallbackIntervalMs: 0 });
+  await runMultiGroupFixture(groups, groupId => multiGroupHtml({ groupId, hasAddGroups: true, viLocale: true, pickerGroups: [{ name: 'Nhóm Việt 2' }, { name: 'Nhóm Việt 3' }] }), async ({ page, submissions }) => {
+    const result = await fastMulti.post({ page, profileId: 'fixture' }, groups[0]!.groupUrl, 'Đăng bài tiếng Việt', [], {
+      groupName: groups[0]!.groupName,
+      additionalGroups: groups.slice(1),
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.data?.crossPostSupported, true);
+    assert.equal(result.data?.groupsPosted, 3);
+    assert.equal(result.data?.crossPostedCount, 2);
+    assert.equal(submissions.length, 1);
+  });
+});

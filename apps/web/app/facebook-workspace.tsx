@@ -13,15 +13,16 @@ import { facebookGroupId, facebookGroupLabel } from '../lib/facebook-group-label
 import { FacebookImagePicker, FacebookPostImages } from './facebook-post-images';
 import { FacebookJoinGroupPicker } from './facebook-join-group-picker';
 import { resolveJoinGroupUrls, type JoinGroupValues } from '../lib/facebook-join-groups';
+import { collectCampaignPhoneNumbers, getGroupPostLink, getLatestJobOutcome, getTaskGroupUrls, matchesDetailStatusFilter, type DetailStatusFilter } from '../lib/facebook-campaign-detail';
 
 interface Account { id: string; username?: string; platform: string; status: string }
 interface Group { id: string; accountId: string; groupUrl: string; groupName?: string | null; status: string; lastSyncedAt: string; account: Account }
 interface GroupCollection { id: string; name: string; description?: string | null; createdAt: string; updatedAt: string; items: Array<{ groupUrl: string }> }
 interface OptInRecipient { id: string; groupUrl: string; profileUrl: string; displayName: string; consentSource: string; consentNote?: string | null; consentRecordedAt: string; revokedAt?: string | null }
-interface JobResult { sideEffectStarted?: boolean; publicationStatus?: string; membershipStatus?: string; messageStatus?: string; commentStatus?: string; postsFound?: number; postsCommented?: number; posts?: Array<{ postUrl?: string; commentStatus?: string; postStatus?: string; reason?: string }>; commentsScanned?: number; phoneCount?: number; phoneNumbers?: string[]; repliesRequested?: number; repliesSent?: number; commentsAvailable?: number; replyStatus?: string; postUrl?: string; groupUrl?: string; profileUrl?: string; displayName?: string; complete?: boolean }
-interface Job { id: string; retrySafety?: 'SAFE' | 'VERIFY' | 'BLOCKED'; attemptCount?: number; status: string; approvalStatus: string; lastError?: string; payload: { groupUrl?: string; postUrl?: string; profileUrl?: string; displayName?: string; maxReplies?: number; maxPosts?: number }; account: Account; runs: Array<{ errorCode?: string; result?: JobResult }> }
-interface Campaign { id: string; name: string; kind: string; approvedAt?: string; pausedAt?: string; cancelledAt?: string; createdAt: string; createdBy?: { id: string; email: string; displayName?: string | null } | null; payload: { text?: string; postUrl?: string; postUrls?: string[]; recipientMode?: 'RANDOM' | 'OPT_IN'; recipientSource?: 'REACTORS' | 'COMMENTERS' | 'REACTORS_AND_COMMENTERS'; maxReplies?: number; maxRecipientsPerPost?: number; mediaAssetIds?: string[]; intervalSeconds?: number; intervalMinSeconds?: number; intervalMaxSeconds?: number; selection?: 'ALL' | 'CUSTOM' | 'COLLECTIONS'; collectionIds?: string[]; collectionNames?: string[]; groupUrls?: string[]; daysRecent?: number; minReactions?: number; maxReactions?: number; minComments?: number; maxComments?: number; maxPosts?: number }; tasks: Job[] }
-interface Values extends JoinGroupValues { name: string; accountScope?: 'ALL' | 'SELECTED'; accountId?: string; accountIds: string[]; syncScope?: 'ALL' | 'SELECTED'; postUrl?: string; postUrls?: string; recipientMode?: 'RANDOM' | 'OPT_IN'; recipientSource?: 'REACTORS' | 'COMMENTERS' | 'REACTORS_AND_COMMENTERS'; selectedGroupUrls?: string[]; messageGroupUrls?: string[]; collectionIds?: string[]; text?: string; mediaAssetIds?: string[]; selection?: 'ALL' | 'CUSTOM' | 'COLLECTIONS'; maxGroupsPerAccount?: number; maxRecipientsPerGroup?: number; maxRecipientsPerPost?: number; maxReplies?: number; daysRecent?: number; minReactions?: number; maxReactions?: number; minComments?: number; maxComments?: number; maxPosts?: number; intervalMinSeconds: number; intervalMaxSeconds: number }
+interface JobResult { sideEffectStarted?: boolean; publicationStatus?: string; membershipStatus?: string; messageStatus?: string; commentStatus?: string; postsFound?: number; postsCommented?: number; posts?: Array<{ postUrl?: string; commentStatus?: string; postStatus?: string; reason?: string }>; commentsScanned?: number; phoneCount?: number; phoneNumbers?: string[]; repliesRequested?: number; repliesSent?: number; commentsAvailable?: number; replyStatus?: string; postUrl?: string; groupUrl?: string; profileUrl?: string; displayName?: string; groupCount?: number; complete?: boolean; groupsRequested?: number; groupsPosted?: number; crossPostedCount?: number; crossPostSupported?: boolean; groups?: Array<{ groupUrl?: string; groupName?: string; publicationStatus?: string; postUrl?: string | null; crossPosted?: boolean; reason?: string }> }
+interface Job { id: string; retrySafety?: 'SAFE' | 'VERIFY' | 'BLOCKED'; attemptCount?: number; status: string; approvalStatus: string; lastError?: string; payload: { groupUrl?: string; groupName?: string; additionalGroups?: Array<{ groupUrl: string; groupName?: string }>; postUrl?: string; profileUrl?: string; displayName?: string; maxReplies?: number; maxPosts?: number }; account: Account; runs: Array<{ errorCode?: string; result?: JobResult }> }
+interface Campaign { id: string; name: string; kind: string; approvedAt?: string; pausedAt?: string; cancelledAt?: string; createdAt: string; createdBy?: { id: string; email: string; displayName?: string | null } | null; payload: { text?: string; postUrl?: string; postUrls?: string[]; recipientMode?: 'RANDOM' | 'OPT_IN'; recipientSource?: 'REACTORS' | 'COMMENTERS' | 'REACTORS_AND_COMMENTERS'; maxReplies?: number; maxRecipientsPerPost?: number; mediaAssetIds?: string[]; intervalSeconds?: number; intervalMinSeconds?: number; intervalMaxSeconds?: number; selection?: 'ALL' | 'CUSTOM' | 'COLLECTIONS'; crossPostEnabled?: boolean; collectionIds?: string[]; collectionNames?: string[]; groupUrls?: string[]; daysRecent?: number; minReactions?: number; maxReactions?: number; minComments?: number; maxComments?: number; maxPosts?: number }; tasks: Job[] }
+interface Values extends JoinGroupValues { name: string; accountScope?: 'ALL' | 'SELECTED'; accountId?: string; accountIds: string[]; syncScope?: 'ALL' | 'SELECTED'; postUrl?: string; postUrls?: string; recipientMode?: 'RANDOM' | 'OPT_IN'; recipientSource?: 'REACTORS' | 'COMMENTERS' | 'REACTORS_AND_COMMENTERS'; selectedGroupUrls?: string[]; messageGroupUrls?: string[]; collectionIds?: string[]; text?: string; mediaAssetIds?: string[]; selection?: 'ALL' | 'CUSTOM' | 'COLLECTIONS'; crossPostEnabled?: boolean; maxGroupsPerAccount?: number; maxRecipientsPerGroup?: number; maxRecipientsPerPost?: number; maxReplies?: number; daysRecent?: number; minReactions?: number; maxReactions?: number; minComments?: number; maxComments?: number; maxPosts?: number; intervalMinSeconds: number; intervalMaxSeconds: number }
 interface CollectionValues { name: string; description?: string; groupUrls: string[] }
 interface OptInValues { groupUrl: string; profileUrl: string; displayName: string; consentSource: string; consentNote?: string; consentRecordedAt: string }
 
@@ -84,7 +85,7 @@ async function request<T>(path: string, body?: unknown, method?: 'GET' | 'POST' 
 const labels: Record<string, string> = {
   JOINED: 'Đã tham gia', PENDING: 'Chờ duyệt', UNKNOWN: 'Chưa xác nhận', REQUIRES_ACTION: 'Cần thao tác',
   PAUSED: 'Đã dừng', PAUSING: 'Đang dừng', CANCELLING: 'Đang hủy', DRAFT: 'Bản nháp', NO_TASKS: 'Chưa có tác vụ', SCHEDULED: 'Đã lên lịch', QUEUED: 'Đang chờ', RUNNING: 'Đang chạy', SUCCEEDED: 'Hoàn tất', FAILED: 'Lỗi', CANCELLED: 'Đã hủy',
-  PUBLISHED: 'Đã đăng', PENDING_APPROVAL: 'Bài chờ duyệt', SENT: 'Đã gửi',
+  PUBLISHED: 'Đã đăng', PENDING_APPROVAL: 'Bài chờ duyệt', SENT: 'Đã gửi', SKIPPED_DUPLICATE: 'Đã xử lý trước đó',
 };
 function status(value: string) {
   return <StatusTag value={value} labels={labels} />;
@@ -142,6 +143,8 @@ export default function FacebookWorkspace({ accounts, canOperate, canAdmin, onNa
   const [optInFilter, setOptInFilter] = useState<'ACTIVE' | 'REVOKED' | 'ALL'>('ACTIVE');
   const [review, setReview] = useState<Campaign>();
   const [retryReview, setRetryReview] = useState<Campaign>();
+  const [detailFilter, setDetailFilter] = useState<DetailStatusFilter>('ALL');
+  const [detailSearch, setDetailSearch] = useState('');
   const [selectedTaskIds, setSelectedTaskIds] = useState<string[]>([]);
   const [verifiedUnsent, setVerifiedUnsent] = useState(false);
   const [controlBusy, setControlBusy] = useState<string>();
@@ -173,7 +176,7 @@ export default function FacebookWorkspace({ accounts, canOperate, canAdmin, onNa
     setBusy(true); setError(undefined);
     try {
       const { groupUrls, selectedGroupUrls, messageGroupUrls, postUrls, syncScope, accountScope, accountId, accountIds,
-        joinSource, joinSourceAccountIds, joinSelectedGroupUrls, ...fields } = values;
+        joinSource, joinSourceAccountIds, joinSelectedGroupUrls, crossPostEnabled, ...fields } = values;
       const scopedAccountIds = mode === 'reply-comments'
         ? (accountId ? [accountId] : [])
         : accountScope === 'SELECTED' ? accountIds : [];
@@ -182,6 +185,7 @@ export default function FacebookWorkspace({ accounts, canOperate, canAdmin, onNa
         ...fields, accountIds: scopedAccountIds, idempotencyKey: key,
         ...(mode === 'sync' ? { scope: syncScope ?? 'ALL', accountIds: syncScope === 'SELECTED' ? values.accountIds : [] } : {}),
         ...(mode === 'join' ? { groupUrls: resolveJoinGroupUrls(values, groups.data ?? []) } : {}),
+        ...(mode === 'post' ? { crossPostEnabled: crossPostEnabled ?? true } : {}),
         ...(mode === 'post' && values.selection === 'CUSTOM' ? { groupUrls: selectedGroupUrls ?? [] } : {}),
         ...(mode === 'comment-group' ? { groupUrls: selectedGroupUrls ?? [] } : {}),
         ...(mode === 'message' ? { groupUrls: messageGroupUrls ?? [] } : {}),
@@ -326,7 +330,7 @@ export default function FacebookWorkspace({ accounts, canOperate, canAdmin, onNa
   const retryKind = (job: Job) => job.retrySafety ?? (job.attemptCount === 0 || job.runs[0]?.result?.sideEffectStarted === false ? 'SAFE' : 'VERIFY');
   const isReady = (job: Job) => accounts.some(account => account.id === job.account.id && account.status === 'READY');
   const openRetry = (campaign: Campaign) => {
-    setError(undefined); setVerifiedUnsent(false); setRetryReview(campaign);
+    setError(undefined); setVerifiedUnsent(false); setDetailFilter('ALL'); setDetailSearch(''); setRetryReview(campaign);
     setSelectedTaskIds(campaign.tasks.filter(job => ['FAILED', 'REQUIRES_ACTION'].includes(job.status) && isReady(job) && retryKind(job) === 'SAFE').map(job => job.id));
   };
   const runControl = async (campaign: Campaign, action: 'pause' | 'resume') => {
@@ -338,11 +342,12 @@ export default function FacebookWorkspace({ accounts, canOperate, canAdmin, onNa
     } catch (caught) { setError(caught instanceof Error ? caught.message : String(caught)); }
     finally { setControlBusy(undefined); }
   };
+  const activeRetryReview = retryReview ? (campaigns.data?.find(campaign => campaign.id === retryReview.id) ?? retryReview) : undefined;
   const retry = async () => {
-    if (!retryReview) return;
+    if (!activeRetryReview) return;
     setBusy(true); setError(undefined);
     try {
-      await request(`campaigns/${retryReview.id}/retry`, { taskIds: selectedTaskIds, verifiedUnsentTaskIds: verifiedUnsent ? selectedTaskIds.filter(id => retryReview.tasks.some(job => job.id === id && retryKind(job) === 'VERIFY')) : [] });
+      await request(`campaigns/${activeRetryReview.id}/retry`, { taskIds: selectedTaskIds, verifiedUnsentTaskIds: verifiedUnsent ? selectedTaskIds.filter(id => activeRetryReview.tasks.some(job => job.id === id && retryKind(job) === 'VERIFY')) : [] });
       setRetryReview(undefined); await refresh(); void message.success('Đã lên lịch lại các tác vụ được chọn; phần hoàn thành được giữ nguyên.');
     } catch (caught) { setError(caught instanceof Error ? caught.message : String(caught)); }
     finally { setBusy(false); }
@@ -351,45 +356,81 @@ export default function FacebookWorkspace({ accounts, canOperate, canAdmin, onNa
     title: `Hủy chiến dịch “${campaign.name}”?`, content: 'Hủy phần chưa hoàn thành và không thể tiếp tục chiến dịch này. Thao tác đang chạy được kết thúc an toàn. Dùng Dừng nếu muốn tiếp tục sau.', okText: 'Hủy chiến dịch', cancelText: 'Giữ lại', okButtonProps: { danger: true },
     onOk: async () => { try { await request(`campaigns/${campaign.id}/cancel`, {}); await refresh(); message.success('Đã hủy chiến dịch'); } catch (caught) { void message.error(caught instanceof Error ? caught.message : String(caught)); throw caught; } },
   });
-  const campaignSummary = (campaign: Campaign) => {
-    const grouped = new Map<string, { target: string; url?: string; tasks: number; succeeded: number; commentsScanned: number; phoneCount: number; phoneNumbers: Set<string>; postsFound: number; postsCommented: number; repliesSent: number; repliesRequested: number; commentsAvailable: number; statuses: Set<string> }>();
-    for (const job of campaign.tasks) {
-      const result = job.runs[0]?.result;
-      const target = job.payload.postUrl ?? job.payload.groupUrl ?? job.payload.profileUrl ?? 'Danh sách nhóm đã tham gia';
-      const row = grouped.get(target) ?? { target, url: job.payload.postUrl ?? job.payload.groupUrl ?? job.payload.profileUrl, tasks: 0, succeeded: 0, commentsScanned: 0, phoneCount: 0, phoneNumbers: new Set<string>(), postsFound: 0, postsCommented: 0, repliesSent: 0, repliesRequested: 0, commentsAvailable: 0, statuses: new Set<string>() };
-      row.tasks += 1;
-      if (job.status === 'SUCCEEDED') row.succeeded += 1;
-      row.statuses.add(job.status);
-      for (const value of [result?.publicationStatus, result?.membershipStatus, result?.messageStatus, result?.commentStatus, result?.replyStatus]) {
-        if (value) row.statuses.add(value);
-      }
-      row.commentsScanned += result?.commentsScanned ?? 0;
-      row.postsFound += result?.postsFound ?? 0;
-      row.postsCommented += result?.postsCommented ?? 0;
-      row.phoneCount += result?.phoneCount ?? result?.phoneNumbers?.length ?? 0;
-      row.repliesSent += result?.repliesSent ?? 0;
-      row.repliesRequested += result?.repliesRequested ?? job.payload.maxReplies ?? 0;
-      row.commentsAvailable += result?.commentsAvailable ?? 0;
-      for (const phone of result?.phoneNumbers ?? []) row.phoneNumbers.add(phone);
-      grouped.set(target, row);
+  const renderTaskTarget = (job: Job) => {
+    const result = getLatestJobOutcome(job).result;
+    const profileUrl = result?.profileUrl ?? job.payload.profileUrl;
+    const displayName = result?.displayName ?? job.payload.displayName;
+    const scopeUrl = result?.groupUrl ?? job.payload.groupUrl;
+    if (job.payload.postUrl) return targetLink(job.payload.postUrl, 'Bài viết cần quét');
+    if (profileUrl) {
+      return <Space orientation="vertical" size={2}>
+        {targetLink(profileUrl, displayName ?? profileUrl)}
+        <Typography.Text type="secondary">{scopeUrl ? groupLabelByUrl.get(scopeUrl) ?? scopeUrl : 'Người nhận từ bài viết'}</Typography.Text>
+      </Space>;
     }
-    return [...grouped.values()].map(row => ({ ...row, phoneNumbers: [...row.phoneNumbers] }));
+    if (scopeUrl) {
+      const additional = job.payload.additionalGroups ?? [];
+      if (!additional.length) return targetLink(scopeUrl, groupLabelByUrl.get(scopeUrl) ?? job.payload.groupName ?? scopeUrl);
+      return <Space orientation="vertical" size={4}>
+        {targetLink(scopeUrl, groupLabelByUrl.get(scopeUrl) ?? job.payload.groupName ?? scopeUrl)}
+        <Tag color="blue">+{additional.length} nhóm thêm (tổng {additional.length + 1} nhóm)</Tag>
+        <Space orientation="vertical" size={1}>
+          {additional.map(extra => (
+            <Typography.Text key={extra.groupUrl} type="secondary" style={{ fontSize: 12 }}>
+              • <a href={extra.groupUrl} target="_blank" rel="noreferrer">{groupLabelByUrl.get(extra.groupUrl) ?? extra.groupName ?? facebookGroupId(extra.groupUrl)}</a>
+            </Typography.Text>
+          ))}
+        </Space>
+      </Space>;
+    }
+    return 'Quét nhóm đã tham gia';
   };
-  const summaryTable = (campaign: Campaign) => {
-    const rows = campaignSummary(campaign);
-    if (!rows.length) return null;
-    return <><Typography.Title level={5} style={{ marginTop: 0 }}>Tổng hợp kết quả theo đích</Typography.Title><Table className="campaign-table" size="small" rowKey="target" dataSource={rows} pagination={tablePagination('đích')} scroll={{ x: 700 }} columns={[
-      { title: 'Đích', render: (_, row) => row.url ? targetLink(row.url, row.target) : row.target },
-      { title: 'Tiến độ', render: (_, row) => `${row.succeeded}/${row.tasks} tác vụ hoàn tất` },
-      { title: 'Kết quả', render: (_, row) => <Space orientation="vertical" size={2}>{row.postsFound ? <Typography.Text type="secondary">Đã cmt {row.postsCommented}/{row.postsFound} bài</Typography.Text> : null}{row.commentsScanned || row.phoneCount ? <Typography.Text type="secondary">{row.commentsScanned} bình luận · {row.phoneNumbers.length || row.phoneCount} SĐT</Typography.Text> : null}{row.phoneNumbers.length ? <Typography.Text copyable={{ text: row.phoneNumbers.join(', ') }} type="secondary">{row.phoneNumbers.join(', ')}</Typography.Text> : null}{row.repliesRequested ? <Typography.Text type="secondary">Đã rep {row.repliesSent}/{row.repliesRequested} lượt{row.commentsAvailable ? ` · ${row.commentsAvailable} bình luận có thể rep` : ''}</Typography.Text> : null}{!row.postsFound && !row.commentsScanned && !row.phoneCount && !row.phoneNumbers.length && !row.repliesRequested ? <Space size={4}>{[...row.statuses].map(value => <span key={value}>{status(value)}</span>)}</Space> : null}</Space> },
-    ]} /></>;
+  const renderTaskResult = (job: Job) => {
+    const outcome = getLatestJobOutcome(job);
+    const result = outcome.result;
+    return <Space orientation="vertical" size={2}>
+      <Space wrap size={4}>
+        {status(outcome.displayTag)}
+        {typeof result?.crossPostSupported === 'boolean' && (result.groups?.length ?? 0) > 1
+          ? result.crossPostSupported
+            ? (result.crossPostedCount ?? 0) > 0
+              ? <Tag color="cyan">Add groups (+{result.crossPostedCount})</Tag>
+              : <Tag>Add groups (tự động fallback)</Tag>
+            : <Tag color="default">Đăng từng nhóm (không có Add groups)</Tag>
+          : null}
+      </Space>
+      {result?.groups?.length ? <Space orientation="vertical" size={1}>
+        <Typography.Text type="secondary">Đã đăng {result.groupsPosted ?? 0}/{result.groupsRequested ?? result.groups.length} nhóm</Typography.Text>
+        {result.groups.map((item, index) => {
+          const itemUrl = item.groupUrl ?? '';
+          const label = itemUrl ? (groupLabelByUrl.get(itemUrl) ?? item.groupName ?? facebookGroupId(itemUrl)) : (item.groupName ?? `Nhóm ${index + 1}`);
+          const pubStatus = item.publicationStatus ?? 'FAILED';
+          const viewPostUrl = getGroupPostLink(item);
+          return <Typography.Text key={`${itemUrl || index}-${index}`} type="secondary" style={{ fontSize: 12 }}>
+            {status(pubStatus)}{' '}
+            {itemUrl ? <a href={itemUrl} target="_blank" rel="noreferrer">{label}</a> : label}
+            {item.crossPosted ? ' (Add groups)' : ''}
+            {viewPostUrl ? <> · <a href={viewPostUrl} target="_blank" rel="noreferrer">Xem bài</a></> : null}
+            {item.reason ? ` · ${item.reason}` : ''}
+          </Typography.Text>;
+        })}
+      </Space> : null}
+      {typeof result?.groupCount === 'number' ? <Typography.Text type="secondary">Đã đồng bộ {result.groupCount} nhóm{result.complete === false ? ' · Chưa đọc hết danh sách' : ''}</Typography.Text> : null}
+      {result?.profileUrl ? <Typography.Text type="secondary">Đã inbox: <a href={result.profileUrl} target="_blank" rel="noreferrer">{result.displayName ?? result.profileUrl}</a></Typography.Text> : null}
+      {result?.postsFound != null ? <Typography.Text type="secondary">Đã cmt {result.postsCommented ?? 0}/{result.postsFound} bài</Typography.Text> : null}
+      {result?.posts?.length ? <Space orientation="vertical" size={1}>{result.posts.slice(0, 12).map((post, index) => post.postUrl ? <Typography.Text key={`${post.postUrl}-${index}`} type="secondary">{post.commentStatus === 'SENT' || post.postStatus === 'SENT' ? 'Đã comment: ' : 'Bài: '}<a href={post.postUrl} target="_blank" rel="noreferrer">{post.postUrl}</a>{post.reason ? ` · ${post.reason}` : ''}</Typography.Text> : null)}{result.posts.length > 12 ? <Typography.Text type="secondary">… và {result.posts.length - 12} bài khác</Typography.Text> : null}</Space> : null}
+      {result?.commentsScanned != null ? <Typography.Text type="secondary">Đã quét {result.commentsScanned} bình luận · {result.phoneCount ?? 0} SĐT</Typography.Text> : null}
+      {result?.phoneNumbers?.length ? <Typography.Text copyable={{ text: result.phoneNumbers.join(', ') }} type="secondary">{result.phoneNumbers.join(', ')}</Typography.Text> : null}
+      {result?.repliesRequested != null ? <Typography.Text type="secondary">Đã rep {result.repliesSent ?? 0}/{result.repliesRequested} lượt{result.commentsAvailable != null ? ` · ${result.commentsAvailable} bình luận có thể rep` : ''}</Typography.Text> : null}
+      {outcome.error ? <Typography.Text type="secondary">{outcome.error}</Typography.Text> : null}
+    </Space>;
   };
   const jobsTable = (jobs: Job[]) => <Table<Job> className="campaign-table" size="small" rowKey="id" dataSource={jobs} pagination={tablePagination('tác vụ')} scroll={{ x: 650 }} columns={[
     { title: 'Profile', render: (_, job) => <Space orientation="vertical" size={3}><strong>{job.account.username ?? job.account.id}</strong><Typography.Text type="secondary">{isReady(job) ? 'Profile sẵn sàng' : 'Profile chưa sẵn sàng'}</Typography.Text></Space> },
-    { title: 'Đích', render: (_, job) => { const result = job.runs[0]?.result; const profileUrl = result?.profileUrl ?? job.payload.profileUrl; const displayName = result?.displayName ?? job.payload.displayName; const scopeUrl = result?.groupUrl ?? job.payload.groupUrl; return job.payload.postUrl ? targetLink(job.payload.postUrl, 'Bài viết cần quét') : profileUrl ? <Space orientation="vertical" size={2}>{targetLink(profileUrl, displayName ?? profileUrl)}<Typography.Text type="secondary">{scopeUrl ? groupLabelByUrl.get(scopeUrl) ?? scopeUrl : 'Người nhận từ bài viết'}</Typography.Text></Space> : scopeUrl ? targetLink(scopeUrl, scopeUrl) : 'Quét nhóm đã tham gia'; } },
-    { title: 'Kết quả', render: (_, job) => { const result = job.runs[0]?.result; return <Space orientation="vertical" size={2}>{status(job.status)}{result?.publicationStatus ? status(result.publicationStatus) : null}{result?.membershipStatus ? status(result.membershipStatus) : null}{result?.messageStatus ? status(result.messageStatus) : null}{result?.commentStatus ? status(result.commentStatus) : null}{result?.replyStatus ? status(result.replyStatus) : null}{result?.profileUrl ? <Typography.Text type="secondary">Đã inbox: <a href={result.profileUrl} target="_blank" rel="noreferrer">{result.displayName ?? result.profileUrl}</a></Typography.Text> : null}{result?.postsFound != null ? <Typography.Text type="secondary">Đã cmt {result.postsCommented ?? 0}/{result.postsFound} bài</Typography.Text> : null}{result?.posts?.length ? <Space orientation="vertical" size={1}>{result.posts.slice(0, 12).map((post, index) => post.postUrl ? <Typography.Text key={`${post.postUrl}-${index}`} type="secondary">{post.commentStatus === 'SENT' || post.postStatus === 'SENT' ? 'Đã comment: ' : 'Bài: '}<a href={post.postUrl} target="_blank" rel="noreferrer">{post.postUrl}</a>{post.reason ? ` · ${post.reason}` : ''}</Typography.Text> : null)}{result.posts.length > 12 ? <Typography.Text type="secondary">… và {result.posts.length - 12} bài khác</Typography.Text> : null}</Space> : null}{result?.commentsScanned != null ? <Typography.Text type="secondary">Đã quét {result.commentsScanned} bình luận · {result.phoneCount ?? 0} SĐT</Typography.Text> : null}{result?.phoneNumbers?.length ? <Typography.Text copyable={{ text: result.phoneNumbers.join(', ') }} type="secondary">{result.phoneNumbers.join(', ')}</Typography.Text> : null}{result?.repliesRequested != null ? <Typography.Text type="secondary">Đã rep {result.repliesSent ?? 0}/{result.repliesRequested} lượt{result.commentsAvailable != null ? ` · ${result.commentsAvailable} bình luận có thể rep` : ''}</Typography.Text> : null}{job.lastError ? <Typography.Text type="secondary">{job.lastError}</Typography.Text> : null}</Space>; } },
+    { title: 'Đích', render: (_, job) => renderTaskTarget(job) },
+    { title: 'Kết quả', render: (_, job) => renderTaskResult(job) },
   ]} />;
-  const retryMode = Boolean(retryReview && campaignStatus(retryReview) === 'REQUIRES_ACTION');
+  const retryMode = Boolean(activeRetryReview && campaignStatus(activeRetryReview) === 'REQUIRES_ACTION');
   const facebookCampaigns = campaigns.data ?? [];
   const activeCampaignCount = facebookCampaigns.filter(campaign => ['SCHEDULED', 'RUNNING', 'PAUSING'].includes(campaignStatus(campaign))).length;
   const issueCampaignCount = facebookCampaigns.filter(campaign => campaignStatus(campaign) === 'REQUIRES_ACTION').length;
@@ -397,8 +438,14 @@ export default function FacebookWorkspace({ accounts, canOperate, canAdmin, onNa
   const intervalMaximum = mode === 'message' || mode === 'message-reactors' || mode === 'reply-comments' || mode === 'comment-group' ? 86_400 : 3_600;
   const intervalField = <Form.Item className="campaign-interval-field" label="Khoảng cách ngẫu nhiên giữa tác vụ cùng account (giây)" required extra="Mỗi lần nghỉ chọn ngẫu nhiên một số nguyên trong khoảng. Mặc định 8–12 giây, tối thiểu 5 giây.">
     <Flex className="campaign-interval-controls" gap={8} align="center" wrap>
-      <Form.Item name="intervalMinSeconds" noStyle rules={[{ required: true, message: 'Nhập thời gian tối thiểu' }]}><InputNumber addonBefore="Từ" min={5} max={intervalMaximum} /></Form.Item>
-      <Form.Item name="intervalMaxSeconds" dependencies={['intervalMinSeconds']} noStyle rules={[{ required: true, message: 'Nhập thời gian tối đa' }, ({ getFieldValue }) => ({ validator: (_, value) => value >= getFieldValue('intervalMinSeconds') ? Promise.resolve() : Promise.reject(new Error('Thời gian tối đa phải ≥ tối thiểu')) })]}><InputNumber addonBefore="Đến" min={5} max={intervalMaximum} /></Form.Item>
+      <Space.Compact className="campaign-interval-input">
+        <Space.Addon>Từ</Space.Addon>
+        <Form.Item name="intervalMinSeconds" noStyle rules={[{ required: true, message: 'Nhập thời gian tối thiểu' }]}><InputNumber min={5} max={intervalMaximum} /></Form.Item>
+      </Space.Compact>
+      <Space.Compact className="campaign-interval-input">
+        <Space.Addon>Đến</Space.Addon>
+        <Form.Item name="intervalMaxSeconds" dependencies={['intervalMinSeconds']} noStyle rules={[{ required: true, message: 'Nhập thời gian tối đa' }, ({ getFieldValue }) => ({ validator: (_, value) => value >= getFieldValue('intervalMinSeconds') ? Promise.resolve() : Promise.reject(new Error('Thời gian tối đa phải ≥ tối thiểu')) })]}><InputNumber min={5} max={intervalMaximum} /></Form.Item>
+      </Space.Compact>
     </Flex>
   </Form.Item>;
   return <div className="facebook-workspace">
@@ -468,7 +515,7 @@ export default function FacebookWorkspace({ accounts, canOperate, canAdmin, onNa
        {(campaigns.data?.length ?? 0) >= campaignLimit && campaignLimit < 2_000 ? <Flex justify="center" style={{ marginTop: 16 }}><Button loading={campaigns.isFetching} onClick={() => setCampaignLimit(limit => Math.min(2_000, limit + 50))}>Tải thêm chiến dịch cũ</Button></Flex> : null}
     </Card>}
     <Modal className="campaign-create-modal" title={mode === 'sync' ? 'Đồng bộ nhóm đã tham gia' : mode === 'join' ? 'Tham gia danh sách nhóm' : mode === 'message' ? recipientMode === 'OPT_IN' ? 'Nhắn người đã đồng ý nhận tin' : 'Nhắn thành viên nhóm' : mode === 'message-reactors' ? 'Nhắn người react/bình luận bài viết' : mode === 'scan-comments' ? 'Quét số điện thoại trong bình luận' : mode === 'reply-comments' ? 'Rep bình luận trong bài viết' : mode === 'comment-group' ? 'Cmt vào bài viết trong nhóm' : 'Đăng bài vào nhóm'} open={mode !== null} onCancel={() => { if (!busy && !uploadingImages) setMode(null); }} destroyOnHidden width={820} confirmLoading={busy} cancelButtonProps={{ disabled: busy || uploadingImages }} footer={<Space className="campaign-modal-actions"><Button onClick={() => setMode(null)} disabled={busy || uploadingImages}>Đóng</Button><Button disabled={busy || uploadingImages} onClick={() => { submitIntent.current = 'DRAFT'; submitCampaignForm(); }}>Lưu bản nháp</Button><Button type="primary" disabled={!canAdmin || !ready.length || busy || uploadingImages} onClick={() => void runNow()}>Duyệt & xếp hàng</Button></Space>}>
-        <Form<Values> className="campaign-create-form" id="facebook-form" form={form} key={key} layout="vertical" preserve={false} disabled={busy} initialValues={{ accountScope: 'ALL', accountIds: [], syncScope: 'ALL', mediaAssetIds: [], recipientMode: 'RANDOM', recipientSource: 'REACTORS', intervalMinSeconds: 8, intervalMaxSeconds: 12, selection: 'ALL', maxGroupsPerAccount: 5, maxRecipientsPerGroup: 10, maxRecipientsPerPost: 10, daysRecent: 7, minReactions: 0, minComments: 0, maxPosts: 10 }} onFinish={(values) => void submit(values)}>
+        <Form<Values> className="campaign-create-form" id="facebook-form" form={form} key={key} layout="vertical" preserve={false} disabled={busy} initialValues={{ accountScope: 'ALL', accountIds: [], syncScope: 'ALL', mediaAssetIds: [], recipientMode: 'RANDOM', recipientSource: 'REACTORS', intervalMinSeconds: 8, intervalMaxSeconds: 12, selection: 'ALL', crossPostEnabled: true, maxGroupsPerAccount: 5, maxRecipientsPerGroup: 10, maxRecipientsPerPost: 10, daysRecent: 7, minReactions: 0, minComments: 0, maxPosts: 10 }} onFinish={(values) => void submit(values)}>
         {mode !== 'sync' ? <Form.Item name="name" label="Tên chiến dịch" rules={[{ required: true, whitespace: true }, { max: 120 }]}><Input placeholder="Ví dụ: Bài giới thiệu tháng 9" /></Form.Item> : null}
         {mode === 'sync' ? <>
           <Typography.Paragraph type="secondary">Quét danh sách nhóm đã tham gia trực tiếp trên Facebook của từng profile, bao gồm nhóm tham gia thủ công và nhóm ngoài chiến dịch. Profile cần sẵn sàng, browser đã đóng và proxy hoạt động.</Typography.Paragraph>
@@ -499,6 +546,9 @@ export default function FacebookWorkspace({ accounts, canOperate, canAdmin, onNa
           <Form.Item name="selection" label="Nhóm đăng bài"><Select options={[{ value: 'ALL', label: 'Tất cả nhóm đã tham gia' }, { value: 'COLLECTIONS', label: 'Chọn theo tập hợp nhóm' }, { value: 'CUSTOM', label: 'Tự chọn trong nhóm đã đồng bộ' }]} /></Form.Item>
           <Form.Item noStyle shouldUpdate={(before, after) => before.selection !== after.selection}>{({ getFieldValue }) => getFieldValue('selection') === 'CUSTOM' ? <SyncedGroupPicker groups={groups.data ?? []} accounts={accounts} loading={groups.isLoading} /> : getFieldValue('selection') === 'COLLECTIONS' ? <CollectionPicker collections={collections.data ?? []} loading={collections.isLoading} /> : null}</Form.Item>
           <div className="campaign-settings-row"><Form.Item className="campaign-number-field" name="maxGroupsPerAccount" label="Tối đa số nhóm / account" extra="Các nhóm được giao tuần tự theo vòng tròn để số lượng giữa các account cân bằng; không chọn ngẫu nhiên." rules={[{ required: true, message: 'Nhập số nhóm tối đa cho mỗi account' }]}><InputNumber min={1} max={500} /></Form.Item>{intervalField}</div>
+          <Form.Item name="crossPostEnabled" valuePropName="checked" extra="Mỗi lần đăng chọn tối đa 1 nhóm chính + 9 nhóm thêm (Add groups, tổng 10 nhóm). Nếu profile chưa có tính năng này hoặc có ảnh không hỗ trợ, hệ thống tự động đăng lần lượt từng nhóm còn lại.">
+            <Checkbox>Đăng nhiều nhóm cùng lúc (Add groups — tối đa +9 nhóm / lần đăng)</Checkbox>
+          </Form.Item>
         </> : null}
           {mode === 'comment-group' ? <>
           <Alert type="info" showIcon title="Bình luận các bài viết phù hợp trong nhóm" description="Profile sẽ mở bảng tin nhóm, lọc bài viết theo thời gian, số tim và số bình luận, sau đó bình luận từng bài phù hợp. Mỗi profile chỉ xử lý các nhóm mà profile đó đã tham gia." style={{ marginBottom: 16 }} />
@@ -569,27 +619,104 @@ export default function FacebookWorkspace({ accounts, canOperate, canAdmin, onNa
         <Form.Item name="consentNote" label="Ghi chú bằng chứng" rules={[{ max: 1000 }]}><Input.TextArea rows={3} showCount maxLength={1000} /></Form.Item>
       </Form>
     </Modal>
-    <Modal className="campaign-detail-modal" title={<PageSectionTitle title={retryReview?.name ?? 'Chi tiết chiến dịch Facebook'} description={retryMode ? 'Kết quả và tác vụ cần chạy lại' : 'Chi tiết chiến dịch và kết quả theo từng profile'} />} open={!!retryReview} width={1100} destroyOnHidden okText={retryMode ? 'Chạy lại tác vụ đã chọn' : 'Đóng'} cancelText="Đóng" confirmLoading={busy} okButtonProps={retryMode ? { disabled: !selectedTaskIds.length || !canAdmin } : undefined} onOk={() => { if (retryMode) void retry(); else setRetryReview(undefined); }} onCancel={() => { if (!busy) setRetryReview(undefined); }}>
-      {retryMode && retryReview ? <>
-        <CampaignDetailOverview items={[{ label: 'Loại', value: campaignKindLabel(retryReview) }, { label: 'Profile', value: new Set(retryReview.tasks.map(job => job.account.id)).size }, { label: 'Chờ ngẫu nhiên', value: `${retryReview.payload.intervalMinSeconds ?? retryReview.payload.intervalSeconds ?? 10}–${retryReview.payload.intervalMaxSeconds ?? retryReview.payload.intervalMinSeconds ?? retryReview.payload.intervalSeconds ?? 10} giây` }, { label: 'Tác vụ hoàn tất', value: `${retryReview.tasks.filter(job => job.status === 'SUCCEEDED').length}/${retryReview.tasks.length}` }, { label: 'Trạng thái', value: status(campaignStatus(retryReview)) }]} />
-        <Alert type="info" showIcon title="Tác vụ đã hoàn thành chỉ để xem; chỉ tác vụ chưa hoàn thành mới được chọn chạy lại." description="Profile phải sẵn sàng, proxy kết nối được và browser đã đóng. Với tin nhắn, kiểm tra hội thoại trước khi xác nhận chưa gửi để tránh gửi trùng." style={{ marginBottom: 16 }} />
-        {retryReview.tasks.some(job => ['FAILED', 'REQUIRES_ACTION'].includes(job.status) && retryKind(job) === 'VERIFY') ? <Alert type="warning" showIcon title="Một số tác vụ chưa rõ kết quả gửi" description={<Checkbox checked={verifiedUnsent} onChange={event => { setVerifiedUnsent(event.target.checked); if (!event.target.checked) setSelectedTaskIds(ids => ids.filter(id => retryReview.tasks.some(job => job.id === id && retryKind(job) === 'SAFE'))); }}>Tôi đã kiểm tra trên Facebook: các tác vụ chưa rõ kết quả mà tôi chọn chưa gửi yêu cầu hoặc đăng bài thành công.</Checkbox>} style={{ marginBottom: 16 }} /> : null}
-        <Typography.Paragraph type="secondary">{selectedTaskIds.length} tác vụ được chọn. Tác vụ đã hoàn thành không thể chọn; profile chưa sẵn sàng cũng không thể chọn. {!canAdmin ? 'Tài khoản hiện tại chỉ có quyền xem.' : <Button type="link" onClick={() => { setRetryReview(undefined); onNavigateProfiles(); }}>Mở Profiles</Button>}</Typography.Paragraph>
-        {summaryTable(retryReview)}
-        <Table<Job> rowKey="id" size="small" dataSource={[...retryReview.tasks].sort((a, b) => {
-          const retryable = (job: Job) => Number(!['FAILED', 'REQUIRES_ACTION'].includes(job.status) || !isReady(job));
-          return retryable(a) - retryable(b);
-        })} pagination={tablePagination('tác vụ')} scroll={{ x: 850 }} rowSelection={{ selectedRowKeys: selectedTaskIds, onChange: keys => setSelectedTaskIds(keys.map(String)), getCheckboxProps: job => ({ disabled: !canAdmin || !['FAILED', 'REQUIRES_ACTION'].includes(job.status) || !isReady(job) || retryKind(job) === 'VERIFY' && !verifiedUnsent }) }} columns={[
-          { title: 'Profile', render: (_, job) => <Space orientation="vertical" size={2}><strong>{job.account.username ?? job.account.id}</strong><Typography.Text type="secondary">{isReady(job) ? 'Sẵn sàng' : 'Cần đăng nhập / kiểm tra phiên'}</Typography.Text></Space> },
-          { title: 'Đích', render: (_, job) => job.payload.postUrl ? targetLink(job.payload.postUrl, 'Bài viết cần quét') : job.payload.profileUrl ? targetLink(job.payload.profileUrl, job.payload.displayName ?? job.payload.profileUrl) : job.payload.groupUrl ? targetLink(job.payload.groupUrl, job.payload.groupUrl) : 'Quét nhóm đã tham gia' },
-          { title: 'Kết quả', render: (_, job) => { const result = job.runs[0]?.result; return <Space orientation="vertical" size={2}>{status(job.status)}{result?.publicationStatus ? status(result.publicationStatus) : null}{result?.membershipStatus ? status(result.membershipStatus) : null}{result?.messageStatus ? status(result.messageStatus) : null}{result?.commentsScanned != null ? <Typography.Text type="secondary">Đã quét {result.commentsScanned} bình luận · {result.phoneCount ?? 0} SĐT</Typography.Text> : null}{result?.phoneNumbers?.length ? <Typography.Text copyable={{ text: result.phoneNumbers.join(', ') }} type="secondary">{result.phoneNumbers.join(', ')}</Typography.Text> : null}{result?.repliesRequested != null ? <Typography.Text type="secondary">Đã rep {result.repliesSent ?? 0}/{result.repliesRequested} lượt{result.commentsAvailable != null ? ` · ${result.commentsAvailable} bình luận có thể rep` : ''}</Typography.Text> : null}{job.lastError ? <Typography.Text type="secondary">{job.lastError}</Typography.Text> : null}</Space>; } },
-          { title: 'Có thể chạy lại', render: (_, job) => job.status === 'SUCCEEDED' ? <Tag>Đã hoàn thành</Tag> : ['FAILED', 'REQUIRES_ACTION'].includes(job.status) ? retryKind(job) === 'SAFE' ? <Tag color="green">Có thể chọn</Tag> : <Tag color="orange">Cần xác nhận</Tag> : <Tag color="default">Chưa thể chạy lại</Tag> },
-        ]} />
-      </> : retryReview ? <>
-        <CampaignDetailOverview items={[{ label: 'Loại', value: campaignKindLabel(retryReview) }, { label: 'Profile', value: new Set(retryReview.tasks.map(job => job.account.id)).size }, { label: 'Chờ ngẫu nhiên', value: `${retryReview.payload.intervalMinSeconds ?? retryReview.payload.intervalSeconds ?? 10}–${retryReview.payload.intervalMaxSeconds ?? retryReview.payload.intervalMinSeconds ?? retryReview.payload.intervalSeconds ?? 10} giây` }, { label: 'Tác vụ hoàn tất', value: `${retryReview.tasks.filter(job => job.status === 'SUCCEEDED').length}/${retryReview.tasks.length}` }, { label: 'Trạng thái', value: status(campaignStatus(retryReview)) }]} />
-        {summaryTable(retryReview)}
-        {jobsTable(retryReview.tasks)}
-      </> : null}
+    <Modal className="campaign-detail-modal" title={<PageSectionTitle title={activeRetryReview?.name ?? 'Chi tiết chiến dịch Facebook'} description={retryMode ? 'Kết quả và tác vụ cần chạy lại' : 'Chi tiết chiến dịch và kết quả theo từng profile'} />} open={!!activeRetryReview} width={1100} destroyOnHidden okText={retryMode ? 'Chạy lại tác vụ đã chọn' : 'Đóng'} cancelText="Đóng" confirmLoading={busy} okButtonProps={retryMode ? { disabled: !selectedTaskIds.length || !canAdmin } : undefined} onOk={() => { if (retryMode) void retry(); else setRetryReview(undefined); }} onCancel={() => { if (!busy) setRetryReview(undefined); }}>
+      {activeRetryReview ? (() => {
+        const tasks = activeRetryReview.tasks;
+        const succeededCount = tasks.filter(job => job.status === 'SUCCEEDED').length;
+        const issueCount = tasks.filter(job => matchesDetailStatusFilter(job.status, 'ISSUES')).length;
+        const activeCount = tasks.filter(job => matchesDetailStatusFilter(job.status, 'ACTIVE')).length;
+        const scannedPhones = activeRetryReview.kind === 'SCAN_COMMENTS' ? collectCampaignPhoneNumbers(tasks) : [];
+        const needle = detailSearch.trim().toLocaleLowerCase();
+        const filteredTasks = tasks
+          .filter(job => matchesDetailStatusFilter(job.status, detailFilter))
+          .filter(job => {
+            if (!needle) return true;
+            const outcome = getLatestJobOutcome(job);
+            const allGroupUrls = getTaskGroupUrls(job);
+            const allGroupLabels = allGroupUrls.map(url => groupLabelByUrl.get(url) ?? '').filter(Boolean);
+            const extraNames = [
+              job.payload.groupName,
+              ...(job.payload.additionalGroups ?? []).map(item => item.groupName),
+              ...(outcome.result?.groups ?? []).flatMap(item => [item.groupName, item.reason]),
+            ];
+            return [job.account.username, job.account.id, job.payload.postUrl, job.payload.profileUrl, job.payload.displayName, ...allGroupUrls, ...allGroupLabels, ...extraNames, outcome.error]
+              .filter(Boolean)
+              .some(value => String(value).toLocaleLowerCase().includes(needle));
+          });
+        const visibleTasks = retryMode
+          ? [...filteredTasks].sort((a, b) => {
+              const retryable = (job: Job) => Number(!['FAILED', 'REQUIRES_ACTION'].includes(job.status) || !isReady(job));
+              return retryable(a) - retryable(b);
+            })
+          : filteredTasks;
+
+        return <>
+          <CampaignDetailOverview items={[
+            { label: 'Loại', value: campaignKindLabel(activeRetryReview) },
+            { label: 'Profile', value: new Set(tasks.map(job => job.account.id)).size },
+            { label: 'Chờ ngẫu nhiên', value: `${activeRetryReview.payload.intervalMinSeconds ?? activeRetryReview.payload.intervalSeconds ?? 10}–${activeRetryReview.payload.intervalMaxSeconds ?? activeRetryReview.payload.intervalMinSeconds ?? activeRetryReview.payload.intervalSeconds ?? 10} giây` },
+            { label: 'Tác vụ hoàn tất', value: issueCount ? `${succeededCount}/${tasks.length} (${issueCount} cần xử lý)` : `${succeededCount}/${tasks.length}` },
+            { label: 'Trạng thái', value: status(campaignStatus(activeRetryReview)) },
+          ]} />
+          {scannedPhones.length ? (
+            <Alert type="success" showIcon title={`Tổng SĐT tìm thấy (${scannedPhones.length})`} description={<Typography.Text copyable={{ text: scannedPhones.join(', ') }}>{scannedPhones.join(', ')}</Typography.Text>} style={{ marginBottom: 16 }} />
+          ) : null}
+          {retryMode ? <>
+            <Alert type="info" showIcon title="Tác vụ đã hoàn thành chỉ để xem; chỉ tác vụ chưa hoàn thành mới được chọn chạy lại." description="Profile phải sẵn sàng, proxy kết nối được và browser đã đóng. Với tin nhắn, kiểm tra hội thoại trước khi xác nhận chưa gửi để tránh gửi trùng." style={{ marginBottom: 16 }} />
+            {tasks.some(job => ['FAILED', 'REQUIRES_ACTION'].includes(job.status) && retryKind(job) === 'VERIFY') ? <Alert type="warning" showIcon title="Một số tác vụ chưa rõ kết quả gửi" description={<Checkbox checked={verifiedUnsent} onChange={event => { setVerifiedUnsent(event.target.checked); if (!event.target.checked) setSelectedTaskIds(ids => ids.filter(id => tasks.some(job => job.id === id && retryKind(job) === 'SAFE'))); }}>Tôi đã kiểm tra trên Facebook: các tác vụ chưa rõ kết quả mà tôi chọn chưa gửi yêu cầu hoặc đăng bài thành công.</Checkbox>} style={{ marginBottom: 16 }} /> : null}
+            <Typography.Paragraph type="secondary">{selectedTaskIds.length} tác vụ được chọn. Tác vụ đã hoàn thành không thể chọn; profile chưa sẵn sàng cũng không thể chọn. {!canAdmin ? 'Tài khoản hiện tại chỉ có quyền xem.' : <Button type="link" onClick={() => { setRetryReview(undefined); onNavigateProfiles(); }}>Mở Profiles</Button>}</Typography.Paragraph>
+          </> : null}
+          {tasks.length > 1 ? (
+            <Flex justify="space-between" align="center" wrap gap={8} style={{ marginBottom: 12 }}>
+              <Space wrap size={8}>
+                <Select<DetailStatusFilter>
+                  size="small"
+                  style={{ minWidth: 190 }}
+                  value={detailFilter}
+                  onChange={setDetailFilter}
+                  options={[
+                    { value: 'ALL', label: `Tất cả trạng thái (${tasks.length})` },
+                    { value: 'SUCCEEDED', label: `Hoàn tất (${succeededCount})` },
+                    { value: 'ISSUES', label: `Cần xử lý (${issueCount})` },
+                    { value: 'ACTIVE', label: `Đang chờ / chạy (${activeCount})` },
+                  ]}
+                />
+                <Input.Search
+                  size="small"
+                  allowClear
+                  style={{ width: 260 }}
+                  placeholder="Tìm nhóm, đích hoặc profile..."
+                  value={detailSearch}
+                  onChange={event => setDetailSearch(event.target.value)}
+                />
+              </Space>
+              <Typography.Text type="secondary">Hiển thị {visibleTasks.length}/{tasks.length} tác vụ (kết quả lần chạy mới nhất)</Typography.Text>
+            </Flex>
+          ) : null}
+          <Table<Job>
+            className="campaign-table"
+            rowKey="id"
+            size="small"
+            dataSource={visibleTasks}
+            pagination={tablePagination('tác vụ')}
+            scroll={{ x: retryMode ? 850 : 650 }}
+            rowSelection={retryMode ? {
+              selectedRowKeys: selectedTaskIds,
+              onChange: keys => setSelectedTaskIds(keys.map(String)),
+              getCheckboxProps: job => ({ disabled: !canAdmin || !['FAILED', 'REQUIRES_ACTION'].includes(job.status) || !isReady(job) || retryKind(job) === 'VERIFY' && !verifiedUnsent }),
+            } : undefined}
+            columns={[
+              { title: 'Profile', render: (_, job) => <Space orientation="vertical" size={2}><strong>{job.account.username ?? job.account.id}</strong><Typography.Text type="secondary">{isReady(job) ? 'Profile sẵn sàng' : 'Profile chưa sẵn sàng'}</Typography.Text></Space> },
+              { title: 'Đích', render: (_, job) => renderTaskTarget(job) },
+              { title: 'Kết quả (lần chạy cuối)', render: (_, job) => renderTaskResult(job) },
+              ...(retryMode ? [{
+                title: 'Có thể chạy lại',
+                render: (_: unknown, job: Job) => job.status === 'SUCCEEDED' ? <Tag>Đã hoàn thành</Tag> : ['FAILED', 'REQUIRES_ACTION'].includes(job.status) ? retryKind(job) === 'SAFE' ? <Tag color="green">Có thể chọn</Tag> : <Tag color="orange">Cần xác nhận</Tag> : <Tag color="default">Chưa thể chạy lại</Tag>,
+              }] : []),
+            ]}
+          />
+        </>;
+      })() : null}
     </Modal>
     <Modal title="Duyệt & chạy chiến dịch Facebook" open={!!review} onCancel={() => { if (!busy) setReview(undefined); }} width={900} okText="Duyệt & chạy" cancelText="Quay lại" confirmLoading={busy} onOk={() => void approve()}>
        {review ? <><Alert type="warning" showIcon title={review.kind === 'SYNC' ? 'Thao tác này quét danh sách nhóm đã tham gia trên Facebook.' : review.kind === 'MESSAGE' || review.kind === 'MESSAGE_REACTORS' ? 'Thao tác này gửi tin nhắn thật trên Facebook.' : review.kind === 'SCAN_COMMENTS' ? 'Thao tác này mở bài viết và đọc các bình luận trên Facebook.' : review.kind === 'REPLY_COMMENTS' ? 'Thao tác này gửi trả lời thật vào bình luận trên Facebook.' : 'Thao tác này gửi yêu cầu tham gia hoặc đăng bài thật trên Facebook.'} description={review.kind === 'SYNC' ? 'Kiểm tra profile đã sẵn sàng, browser đã đóng và proxy hoạt động trước khi duyệt.' : review.kind === 'MESSAGE' ? review.payload.recipientMode === 'OPT_IN' ? 'Mỗi tác vụ nhắn đúng một người nhận opt-in còn hiệu lực. Kiểm tra bằng chứng đồng ý, nhóm và nội dung trước khi duyệt.' : 'Mỗi tác vụ chọn ngẫu nhiên một thành viên đang hiển thị trong danh sách của nhóm. Kiểm tra nhóm, nội dung, giới hạn và thời gian chờ; dừng nếu Facebook cảnh báo.' : review.kind === 'MESSAGE_REACTORS' ? 'Mỗi tác vụ lấy người react và/hoặc người bình luận theo nguồn đã chọn, bỏ qua profile đã nhắn và chia đều lượt nhắn cho các account. Kiểm tra bài viết, nguồn người nhận và giới hạn trước khi duyệt.' : review.kind === 'SCAN_COMMENTS' ? 'Mỗi bài viết chỉ được giao cho một profile để quét và trích xuất số điện thoại, tránh dữ liệu lặp.' : review.kind === 'REPLY_COMMENTS' ? 'Bài viết chỉ được giao cho một profile để tránh trả lời trùng bình luận; nếu Facebook không xác nhận kết quả, tác vụ sẽ dừng.' : 'Kiểm tra account, nhóm đích, nội dung và quyền đăng bài; tuân thủ quy tắc của nhóm. Không tự vượt CAPTCHA hay trả lời câu hỏi thành viên.'} style={{ marginBottom: 16 }} /><Typography.Paragraph>{review.name} · {new Set(review.tasks.map((job) => job.account.id)).size} account · {review.tasks.length} tác vụ · Random {review.payload.intervalMinSeconds ?? review.payload.intervalSeconds ?? 10}–{review.payload.intervalMaxSeconds ?? review.payload.intervalMinSeconds ?? review.payload.intervalSeconds ?? 10}s/account</Typography.Paragraph>{review.payload.postUrls?.length ? <Typography.Paragraph>URL bài viết ({review.payload.postUrls.length}): {review.payload.postUrls.map((url, index) => <span key={url}>{index ? ' · ' : ''}<a href={url} target="_blank" rel="noreferrer">{url}</a></span>)}</Typography.Paragraph> : review.payload.postUrl ? <Typography.Paragraph>URL bài viết: <a href={review.payload.postUrl} target="_blank" rel="noreferrer">{review.payload.postUrl}</a></Typography.Paragraph> : null}{review.kind === 'MESSAGE_REACTORS' && review.payload.recipientSource ? <Typography.Paragraph>Nguồn người nhận: {review.payload.recipientSource === 'COMMENTERS' ? 'Người đã bình luận' : review.payload.recipientSource === 'REACTORS_AND_COMMENTERS' ? 'Người react và người bình luận' : 'Người đã react'}</Typography.Paragraph> : null}{review.payload.text ? <Typography.Paragraph style={{ whiteSpace: 'pre-wrap', maxHeight: 240, overflowY: 'auto' }}>{review.payload.text}</Typography.Paragraph> : null}{review.payload.maxReplies != null ? <Typography.Paragraph>Số lượt rep: {review.payload.maxReplies}</Typography.Paragraph> : null}{review.payload.maxRecipientsPerPost != null ? <Typography.Paragraph>Số thành viên cần nhắn: {review.payload.maxRecipientsPerPost}</Typography.Paragraph> : null}<FacebookPostImages ids={review.payload.mediaAssetIds} />{jobsTable(review.tasks)}</> : null}

@@ -14,7 +14,7 @@ const contentUrl = (id: string) => `/api/media/${encodeURIComponent(id)}/content
 
 export function FacebookPostImages({ ids = [] }: { ids?: string[] }) {
   if (!ids.length) return null;
-  return <div style={{ marginBottom: 16 }}><Typography.Paragraph type="secondary">{ids.length} ảnh đính kèm · Bấm ảnh để xem lớn</Typography.Paragraph>
+  return <div className="campaign-post-images" style={{ marginBottom: 16 }}><Typography.Paragraph type="secondary">{ids.length} ảnh đính kèm · Bấm ảnh để xem lớn</Typography.Paragraph>
     <Image.PreviewGroup><Flex gap={8} wrap>{ids.map((id, index) => <Image key={id} src={contentUrl(id)} alt={`Ảnh đính kèm ${index + 1}`} width={88} height={88} style={{ objectFit: 'cover', borderRadius: 8 }} />)}</Flex></Image.PreviewGroup>
   </div>;
 }
@@ -79,8 +79,8 @@ export function CampaignImagePicker({ id, value = [], onChange, disabled, onUplo
     {media.isError ? <Typography.Text type="danger">Không tải được thư viện. <Button type="link" onClick={() => void media.refetch()}>Thử lại</Button></Typography.Text> : null}
     <Typography.Text type="secondary">{platform} · JPG, PNG, WebP · Tối đa 10 ảnh, 10 MB/ảnh. Có thể {context === 'message' ? 'gửi ảnh kèm nội dung hoặc chỉ ảnh' : context === 'reply' ? 'rep ảnh kèm nội dung hoặc chỉ ảnh' : 'đăng ảnh kèm nội dung hoặc chỉ ảnh'}.</Typography.Text>
     <Image.PreviewGroup><Flex className="campaign-image-preview-list" gap={12} wrap>{value.map((id, index) => <div className="campaign-image-preview" key={id}>
-      <Image src={contentUrl(id)} alt={`Ảnh ${index + 1}`} width={88} height={88} style={{ objectFit: 'cover', borderRadius: 8 }} />
-      <Flex justify="space-between" align="center"><Typography.Text type="secondary">Ảnh {index + 1}</Typography.Text><Button type="text" size="small" danger icon={<Icon name="close" />} aria-label={`Bỏ ảnh ${index + 1}`} disabled={disabled || uploading} onClick={() => onChange?.(value.filter(item => item !== id))} /></Flex>
+      <Image src={contentUrl(id)} alt={`Ảnh ${index + 1}`} width={88} height={88} style={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: 8 }} />
+      <Flex className="campaign-image-preview-meta" justify="space-between" align="center"><Typography.Text type="secondary">Ảnh {index + 1}</Typography.Text><Button type="text" size="small" danger icon={<Icon name="close" />} aria-label={`Bỏ ảnh ${index + 1}`} disabled={disabled || uploading} onClick={() => onChange?.(value.filter(item => item !== id))} /></Flex>
     </div>)}</Flex></Image.PreviewGroup>
   </Space>;
 }

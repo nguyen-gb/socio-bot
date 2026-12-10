@@ -316,6 +316,10 @@ export class BrowserTaskActivities {
     const actionProgressEntries: Array<Record<string, unknown>> = [];
     const waitForBrowserClose = async () => {
       if (browserCloseWaitCompleted) return;
+      if (action.action === 'SYNC_FACEBOOK_GROUPS') {
+        browserCloseWaitCompleted = true;
+        return;
+      }
       const delayMs = this.config.get('browserCloseDelayMs', { infer: true });
       if (delayMs > 0) await new Promise<void>(resolve => setTimeout(resolve, delayMs));
       browserCloseWaitCompleted = true;
@@ -378,7 +382,9 @@ export class BrowserTaskActivities {
         const assignedProxy = current.account.proxyBinding?.proxy;
         const savedLocaleEnvironment = proxyLocaleEnvironment(assignedProxy);
         const runtimeProxy = await toRuntimeProxy(assignedProxy, this.secrets);
-        const { environment: localeEnvironment, intelligence } = await refreshProxyLocaleEnvironment(runtimeProxy, savedLocaleEnvironment);
+        const { environment: localeEnvironment, intelligence } = reuseOpenBrowser
+          ? { environment: savedLocaleEnvironment, intelligence: undefined }
+          : await refreshProxyLocaleEnvironment(runtimeProxy, savedLocaleEnvironment);
         if (assignedProxy && intelligence && (
           intelligence.timezoneId !== assignedProxy.timezoneId
           || intelligence.locale !== assignedProxy.locale
@@ -479,7 +485,7 @@ export class BrowserTaskActivities {
             };
             session.page.on('console', recordConsole);
             const captureTestScreenshots = this.shouldCaptureStepScreenshots(task);
-            const enableTracing = !isExternalBrowserEngine(resolvedEngine) || captureTestScreenshots;
+            const enableTracing = (!isExternalBrowserEngine(resolvedEngine) && !['SYNC_FACEBOOK_GROUPS', 'JOIN_FACEBOOK_GROUP'].includes(action.action)) || captureTestScreenshots;
             let tracingStarted = false;
             if (enableTracing) {
               await withDeadline(session.context.tracing.start({
@@ -499,19 +505,29 @@ export class BrowserTaskActivities {
               const effectiveLocale = session.locale ?? (autoLocale ? undefined : profileLocale);
               let blocked: ActionResult | undefined;
               if (action.platform === 'FACEBOOK' && facebookBrowserAction) {
-                const loginSettings = profileLoginSettings(current.account.browserProfile?.metadata);
-                const credentials = loginSettings.credentialsRef ? await this.secrets.profileCredentials(loginSettings.credentialsRef) : undefined;
-                await initializePlatformSession(session, 'FACEBOOK', credentials, {
-                  locale: effectiveLocale,
-                  entryUrl: platformHomeUrl('FACEBOOK', effectiveLocale),
-                });
-                if (await isPlatformChallenged(session, 'FACEBOOK')) {
-                  await this.anticaptcha?.trySolveVisibleRecaptcha(session.page);
+                const alreadyAuthenticated = reuseOpenBrowser && await isPlatformAuthenticated(session, 'FACEBOOK');
+                if (!alreadyAuthenticated) {
+                  const loginSettings = profileLoginSettings(current.account.browserProfile?.metadata);
+                  const credentials = loginSettings.credentialsRef ? await this.secrets.profileCredentials(loginSettings.credentialsRef) : undefined;
+                  await initializePlatformSession(session, 'FACEBOOK', credentials, {
+                    locale: effectiveLocale,
+                    entryUrl: action.action === 'SYNC_FACEBOOK_GROUPS'
+                      ? 'https://www.facebook.com/groups/joins/'
+                      : platformHomeUrl('FACEBOOK', effectiveLocale),
+                    ...(action.action === 'SYNC_FACEBOOK_GROUPS'
+                      ? { allowLoginFallback: true, allowPasswordLogin: true }
+                      : {}),
+                  });
                 }
-                if (await isPlatformChallenged(session, 'FACEBOOK')) {
+                let challenged = await isPlatformChallenged(session, 'FACEBOOK');
+                if (challenged) {
+                  await this.anticaptcha?.trySolveVisibleRecaptcha(session.page);
+                  challenged = await isPlatformChallenged(session, 'FACEBOOK');
+                }
+                if (challenged) {
                   blocked = { ok: false, data: { requiresAction: true, accountChallenged: true, reason: 'Facebook yêu cầu xác minh/CAPTCHA. Hãy thao tác thủ công.' } };
                 }
-                if (!blocked && !(await isPlatformAuthenticated(session, 'FACEBOOK'))) {
+                if (!blocked && !alreadyAuthenticated && !(await isPlatformAuthenticated(session, 'FACEBOOK'))) {
                   throw new LoginRequiredError('Không xác nhận được phiên đăng nhập Facebook. Hãy mở browser để đăng nhập hoặc kiểm tra cookie.');
                 }
                 authenticated = !blocked;
@@ -967,19 +983,55 @@ export class BrowserTaskActivities {
   ) {
     const data = result.data ?? {};
     if (task.action === 'SYNC_FACEBOOK_GROUPS' && (result.ok || data.syncSource === 'JOINED_GROUPS_PAGE') && Array.isArray(data.groups)) {
-      const groups = data.groups as Array<{ groupUrl: string; groupName: string | null }>;
-      await this.prisma.$transaction(async (tx) => {
-        // A dynamically-loaded list is not proof that an unobserved group was left.
-        // Check composer availability on the target page before posting instead.
-        for (const group of groups) {
-          const groupUrl = normalizeFacebookGroupUrl(group.groupUrl);
-          await tx.facebookGroupMembership.upsert({
-            where: { accountId_groupUrl: { accountId: task.accountId, groupUrl } },
-            create: { organizationId: task.organizationId, accountId: task.accountId, groupUrl, groupName: group.groupName, status: 'JOINED' },
-            update: { ...(group.groupName ? { groupName: group.groupName } : {}), status: 'JOINED', lastSyncedAt: new Date() },
-          });
-        }
-      }, { timeout: 60_000 });
+      const normalizedGroups = new Map<string, string | null>();
+      for (const group of data.groups as Array<{ groupUrl: string; groupName: string | null }>) {
+        const groupUrl = normalizeFacebookGroupUrl(group.groupUrl);
+        const existingName = normalizedGroups.get(groupUrl);
+        normalizedGroups.set(groupUrl, group.groupName || existingName || null);
+      }
+      const rows = [...normalizedGroups.entries()];
+      if (rows.length) {
+        const syncedAt = new Date();
+        await this.prisma.$transaction(async (tx) => {
+          // A dynamically-loaded list is not proof that an unobserved group was left.
+          // Check composer availability on the target page before posting instead.
+          if (rows.length > 1 && typeof (tx as unknown as { $executeRaw?: unknown }).$executeRaw === 'function') {
+            const chunkSize = 200;
+            for (let offset = 0; offset < rows.length; offset += chunkSize) {
+              const chunk = rows.slice(offset, offset + chunkSize);
+              const values = Prisma.join(
+                chunk.map(([groupUrl, groupName]) => Prisma.sql`(
+                  ${randomUUID()}::uuid,
+                  ${task.organizationId}::uuid,
+                  ${task.accountId}::uuid,
+                  ${groupUrl},
+                  ${groupName},
+                  'JOINED',
+                  ${syncedAt}
+                )`),
+              );
+              await tx.$executeRaw(Prisma.sql`
+                INSERT INTO "FacebookGroupMembership" (
+                  "id", "organizationId", "accountId", "groupUrl", "groupName", "status", "lastSyncedAt"
+                )
+                VALUES ${values}
+                ON CONFLICT ("accountId", "groupUrl") DO UPDATE SET
+                  "groupName" = COALESCE(EXCLUDED."groupName", "FacebookGroupMembership"."groupName"),
+                  "status" = 'JOINED',
+                  "lastSyncedAt" = EXCLUDED."lastSyncedAt"
+              `);
+            }
+            return;
+          }
+          for (const [groupUrl, groupName] of rows) {
+            await tx.facebookGroupMembership.upsert({
+              where: { accountId_groupUrl: { accountId: task.accountId, groupUrl } },
+              create: { organizationId: task.organizationId, accountId: task.accountId, groupUrl, groupName, status: 'JOINED' },
+              update: { ...(groupName ? { groupName } : {}), status: 'JOINED', lastSyncedAt: syncedAt },
+            });
+          }
+        }, { timeout: 60_000 });
+      }
     }
     const payload = task.payload as Record<string, unknown>;
     if (['JOIN_FACEBOOK_GROUP', 'POST_FACEBOOK_GROUP'].includes(task.action) && typeof data.membershipStatus === 'string' && typeof payload.groupUrl === 'string') {
@@ -990,8 +1042,31 @@ export class BrowserTaskActivities {
         update: { status: data.membershipStatus, lastSyncedAt: new Date() },
       });
     }
-    if (task.action === 'POST_FACEBOOK_GROUP' && result.ok && typeof payload.groupUrl === 'string') {
-      await this.prisma.facebookGroupMembership.updateMany({ where: { accountId: task.accountId, organizationId: task.organizationId, groupUrl: normalizeFacebookGroupUrl(payload.groupUrl) }, data: { lastPostAt: new Date() } });
+    if (task.action === 'POST_FACEBOOK_GROUP') {
+      const postedGroupUrls = new Set<string>();
+      if (Array.isArray(data.groups)) {
+        for (const group of data.groups) {
+          if (!group || typeof group !== 'object' || Array.isArray(group)) continue;
+          const record = group as Record<string, unknown>;
+          if ((record.publicationStatus === 'PUBLISHED' || record.publicationStatus === 'PENDING_APPROVAL')
+            && typeof record.groupUrl === 'string') {
+            postedGroupUrls.add(normalizeFacebookGroupUrl(record.groupUrl));
+          }
+        }
+      } else if (result.ok && typeof payload.groupUrl === 'string') {
+        postedGroupUrls.add(normalizeFacebookGroupUrl(payload.groupUrl));
+      }
+      if (postedGroupUrls.size > 0) {
+        const urls = [...postedGroupUrls];
+        await this.prisma.facebookGroupMembership.updateMany({
+          where: {
+            accountId: task.accountId,
+            organizationId: task.organizationId,
+            groupUrl: urls.length === 1 ? urls[0]! : { in: urls },
+          },
+          data: { lastPostAt: new Date() },
+        });
+      }
     }
     if (['MESSAGE_FACEBOOK_RECIPIENT', 'MESSAGE_FACEBOOK_REACTOR'].includes(task.action) && result.ok && data.messageStatus === 'SENT' && typeof data.profileUrl === 'string') {
       const model = (this.prisma as PrismaService & { facebookMessageRecipient?: any }).facebookMessageRecipient;
@@ -1258,6 +1333,21 @@ function buildTaskReport(
     const profileUrl = typeof data.profileUrl === 'string' ? data.profileUrl : undefined;
     if (!profileUrl) return undefined;
     return { action: 'MESSAGE', entries: [entry({ profileUrl, ...(typeof data.displayName === 'string' ? { displayName: data.displayName } : {}), ...(typeof data.groupUrl === 'string' ? { groupUrl: data.groupUrl } : {}), ...(typeof data.postUrl === 'string' ? { postUrl: data.postUrl } : {}) })] };
+  }
+  if (task.action === 'POST_FACEBOOK_GROUP' && Array.isArray(data.groups) && data.groups.length > 0) {
+    return {
+      action: 'POST',
+      entries: data.groups
+        .filter((group): group is Record<string, unknown> => Boolean(group && typeof group === 'object' && !Array.isArray(group)))
+        .map(group => entry({
+          ...(typeof group.groupUrl === 'string' ? { groupUrl: group.groupUrl } : {}),
+          ...(typeof group.groupName === 'string' ? { groupName: group.groupName } : {}),
+          ...(typeof group.postUrl === 'string' ? { postUrl: group.postUrl } : {}),
+          ...(typeof group.publicationStatus === 'string' ? { status: group.publicationStatus } : {}),
+          ...(typeof group.crossPosted === 'boolean' ? { crossPosted: group.crossPosted } : {}),
+          ...(typeof group.reason === 'string' ? { reason: group.reason } : {}),
+        })),
+    };
   }
   if (task.action === 'POST_FACEBOOK_GROUP' && typeof data.groupUrl === 'string') {
     return { action: 'POST', entries: [entry({ groupUrl: data.groupUrl, ...(typeof data.postUrl === 'string' ? { postUrl: data.postUrl } : {}), ...(typeof data.publicationStatus === 'string' ? { status: data.publicationStatus } : {}) })] };

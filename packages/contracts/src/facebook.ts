@@ -210,6 +210,7 @@ export const postFacebookGroupsSchema = campaignBase.extend({
   mediaAssetIds: facebookMediaIdsSchema,
   selection: z.enum(['ALL', 'CUSTOM', 'COLLECTIONS']).default('ALL'),
   maxGroupsPerAccount: z.number().int().min(1).max(500),
+  crossPostEnabled: z.boolean().default(true),
   groupUrls: z.array(facebookGroupUrlSchema).min(1).max(100).transform((urls) => [...new Set(urls)]).optional(),
   collectionIds: z.array(z.uuid()).min(1).max(50).transform((ids) => [...new Set(ids)]).optional(),
 }).refine(input => input.text.length > 0 || input.mediaAssetIds.length > 0, {

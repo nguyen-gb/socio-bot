@@ -548,3 +548,62 @@ test('TikTok IM route interception and tracing are skipped for external non-DM r
     Context.current = original;
   }
 });
+
+test('sync uses bulk $executeRaw upsert in chunks when available and preserves deduplicated group names', async () => {
+  const rawCalls: any[] = [];
+  let upsertCalls = 0;
+  const tx = {
+    $executeRaw: async (query: unknown) => {
+      rawCalls.push(query);
+      return 1;
+    },
+    facebookGroupMembership: {
+      upsert: async () => {
+        upsertCalls += 1;
+      },
+    },
+  };
+  const prisma = { $transaction: async (callback: any) => callback(tx) };
+  const service = new BrowserTaskActivities(prisma as never, {} as never, {} as never, {} as never, {} as never, {} as never, {} as never, {} as never, {} as never);
+  const groups = [
+    ...Array.from({ length: 250 }, (_, index) => ({
+      groupUrl: `https://www.facebook.com/groups/${index + 1}/`,
+      groupName: `Group ${index + 1}`,
+    })),
+    { groupUrl: 'https://m.facebook.com/groups/1/?ref=share', groupName: null },
+  ];
+  await (service as any).persistFacebookResult(
+    { organizationId: '00000000-0000-4000-8000-000000000010', accountId: id, action: 'SYNC_FACEBOOK_GROUPS' },
+    { ok: true, data: { syncSource: 'JOINED_GROUPS_PAGE', complete: true, groups } },
+  );
+  assert.equal(upsertCalls, 0);
+  assert.equal(rawCalls.length, 2);
+});
+
+test('multi-group post persistence updates lastPostAt for all posted groups even on partial failure', async () => {
+  const updates: any[] = [];
+  const prisma = {
+    facebookGroupMembership: {
+      updateMany: async (input: any) => { updates.push(input); return { count: 2 }; },
+    },
+  };
+  const service = new BrowserTaskActivities(prisma as never, {} as never, {} as never, {} as never, {} as never, {} as never, {} as never, {} as never, {} as never);
+  await (service as any).persistFacebookResult(
+    { id, organizationId: 'org', accountId: id, action: 'POST_FACEBOOK_GROUP', payload: { groupUrl: 'https://www.facebook.com/groups/1/' } },
+    {
+      ok: false,
+      data: {
+        groupUrl: 'https://www.facebook.com/groups/1/',
+        groups: [
+          { groupUrl: 'https://www.facebook.com/groups/1/', publicationStatus: 'PUBLISHED', postUrl: 'https://www.facebook.com/groups/1/posts/99/' },
+          { groupUrl: 'https://www.facebook.com/groups/2/', publicationStatus: 'PENDING_APPROVAL', crossPosted: true },
+          { groupUrl: 'https://www.facebook.com/groups/3/', publicationStatus: 'FAILED', reason: 'Composer missing' },
+        ],
+      },
+    },
+  );
+  assert.equal(updates.length, 1);
+  assert.deepEqual(updates[0].where.groupUrl, {
+    in: ['https://www.facebook.com/groups/1/', 'https://www.facebook.com/groups/2/'],
+  });
+});

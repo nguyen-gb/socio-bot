@@ -48,10 +48,26 @@ export const joinFacebookGroupActionSchema = baseActionSchema.extend({
   action: z.literal('JOIN_FACEBOOK_GROUP'),
   payload: z.object({ groupUrl: facebookGroupUrlSchema }),
 });
+export const MAX_FACEBOOK_CROSS_POST_ADDITIONAL_GROUPS = 9;
+export const facebookPostGroupTargetSchema = z.object({
+  groupUrl: facebookGroupUrlSchema,
+  groupName: z.string().trim().max(300).optional(),
+});
+export type FacebookPostGroupTarget = z.infer<typeof facebookPostGroupTargetSchema>;
+
 export const postFacebookGroupActionSchema = baseActionSchema.extend({
   platform: z.literal('FACEBOOK'),
   action: z.literal('POST_FACEBOOK_GROUP'),
-  payload: z.object({ groupUrl: facebookGroupUrlSchema, text: z.string().trim().max(20_000).default(''), mediaAssetIds: facebookMediaIdsSchema })
+  payload: z.object({
+    groupUrl: facebookGroupUrlSchema,
+    groupName: z.string().trim().max(300).optional(),
+    additionalGroups: z.array(facebookPostGroupTargetSchema).max(MAX_FACEBOOK_CROSS_POST_ADDITIONAL_GROUPS).default([]),
+    text: z.string().trim().max(20_000).default(''),
+    mediaAssetIds: facebookMediaIdsSchema,
+    intervalSeconds: z.number().int().min(5).max(3_600).optional(),
+    intervalMinSeconds: z.number().int().min(5).max(3_600).optional(),
+    intervalMaxSeconds: z.number().int().min(5).max(3_600).optional(),
+  })
     .refine(payload => payload.text.length > 0 || payload.mediaAssetIds.length > 0, 'Nhập nội dung hoặc chọn ít nhất một ảnh'),
 });
 export const messageFacebookRecipientActionSchema = baseActionSchema.extend({

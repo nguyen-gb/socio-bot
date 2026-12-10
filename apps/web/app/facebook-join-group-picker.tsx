@@ -2,7 +2,15 @@
 
 import { useEffect, useMemo } from 'react';
 import { Button, Form, Select, Space, Typography } from 'antd';
-import { joinGroupOptions, resolveJoinGroupUrls, type JoinSourceGroup, type JoinGroupValues } from '../lib/facebook-join-groups';
+import {
+  JOIN_GROUPS_MAX,
+  joinGroupChunks,
+  joinGroupOptions,
+  matchingJoinGroupChunkIndex,
+  resolveJoinGroupUrls,
+  type JoinSourceGroup,
+  type JoinGroupValues,
+} from '../lib/facebook-join-groups';
 
 export function FacebookJoinGroupPicker({ groups, loading }: { groups: JoinSourceGroup[]; loading: boolean }) {
   const form = Form.useFormInstance<JoinGroupValues>();
@@ -22,6 +30,14 @@ export function FacebookJoinGroupPicker({ groups, loading }: { groups: JoinSourc
       .sort((a, b) => a.label.localeCompare(b.label, 'vi'));
   }, [groups]);
   const options = useMemo(() => joinGroupOptions(groups, sourceIds ?? []), [groups, sourceIds]);
+  const chunks = useMemo(() => joinGroupChunks(options), [options]);
+  const activeChunkIndex = useMemo(() => matchingJoinGroupChunkIndex(selected, chunks), [selected, chunks]);
+
+  const selectUrls = (urls: string[]) => {
+    form.setFieldValue('joinSelectedGroupUrls', urls);
+    void form.validateFields(['joinSelectedGroupUrls']).catch(() => undefined);
+  };
+
   useEffect(() => {
     if (loading) return;
     const available = new Set(options.map(option => option.value));
@@ -44,15 +60,37 @@ export function FacebookJoinGroupPicker({ groups, loading }: { groups: JoinSourc
         if (loading) throw new Error('Đang tải danh sách nhóm, vui lòng đợi.');
         resolveJoinGroupUrls({ joinSource: 'SYNCED', joinSourceAccountIds: sourceIds, joinSelectedGroupUrls: value }, groups);
       } }]}>
-      <Select mode="multiple" allowClear showSearch optionFilterProp="searchText" maxTagCount="responsive" maxCount={100}
+      <Select mode="multiple" allowClear showSearch optionFilterProp="searchText" maxTagCount="responsive" maxCount={JOIN_GROUPS_MAX}
         disabled={!sourceIds?.length || loading} loading={loading} options={options} placeholder="Tìm theo tên nhóm, link hoặc profile nguồn"
         notFoundContent={sourceIds?.length ? 'Không có nhóm hợp lệ trong nguồn đã chọn.' : 'Chọn profile nguồn trước.'} />
     </Form.Item>
     <Space wrap style={{ marginBottom: 24 }}>
-      <Button size="small" disabled={loading || !options.length || options.length > 100}
-        onClick={() => form.setFieldValue('joinSelectedGroupUrls', options.map(option => option.value))}>Chọn tất cả ({options.length})</Button>
-      <Button size="small" disabled={!selected?.length} onClick={() => form.setFieldValue('joinSelectedGroupUrls', [])}>Bỏ chọn</Button>
-      <Typography.Text type="secondary">Đã chọn {selected?.length ?? 0}/100 nhóm{options.length > 100 ? ' · Nguồn có hơn 100 nhóm, hãy chọn một phần.' : ''}</Typography.Text>
+      {options.length <= JOIN_GROUPS_MAX ? (
+        <Button size="small" disabled={loading || !options.length}
+          onClick={() => selectUrls(options.map(option => option.value))}>Chọn tất cả ({options.length})</Button>
+      ) : chunks.length <= 8 ? (
+        chunks.map(chunk => (
+          <Button key={chunk.index} size="small" disabled={loading}
+            type={activeChunkIndex === chunk.index ? 'primary' : 'default'}
+            onClick={() => selectUrls(chunk.urls)}>
+            {chunk.label}
+          </Button>
+        ))
+      ) : (
+        <Select size="small" style={{ minWidth: 220 }} disabled={loading}
+          placeholder={`Chọn nhanh theo phần (${JOIN_GROUPS_MAX} nhóm)`}
+          value={activeChunkIndex}
+          onChange={(index) => {
+            const chunk = chunks.find(item => item.index === index);
+            if (chunk) selectUrls(chunk.urls);
+          }}
+          options={chunks.map(chunk => ({ value: chunk.index, label: `${chunk.label} · ${chunk.urls.length} nhóm` }))} />
+      )}
+      <Button size="small" disabled={!selected?.length} onClick={() => selectUrls([])}>Bỏ chọn</Button>
+      <Typography.Text type="secondary">
+        Đã chọn {selected?.length ?? 0}/{JOIN_GROUPS_MAX} nhóm
+        {chunks.length > 1 ? ` · Tổng ${options.length} nhóm (${chunks.length} phần, mỗi phần tối đa ${JOIN_GROUPS_MAX} nhóm)` : ''}
+      </Typography.Text>
     </Space>
   </>;
 }

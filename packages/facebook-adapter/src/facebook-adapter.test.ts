@@ -64,6 +64,39 @@ test('a direct Facebook inbox skips a profile completed by an earlier campaign',
   assert.equal(navigations, 0);
 });
 
+test('multi-group post skips already completed groups without navigating when all groups are deduplicated', async () => {
+  let navigations = 0;
+  const reserved: string[] = [];
+  const page = fakePage('about:blank', 0);
+  page.goto = async () => { navigations += 1; return undefined; };
+  const result = await new FacebookAdapter().execute({
+    platform: 'FACEBOOK',
+    accountId,
+    action: 'POST_FACEBOOK_GROUP',
+    payload: {
+      groupUrl: 'https://www.facebook.com/groups/111/',
+      groupName: 'Group 1',
+      additionalGroups: [{ groupUrl: 'https://www.facebook.com/groups/222/', groupName: 'Group 2' }],
+      text: 'Hello',
+      mediaAssetIds: [],
+    },
+  }, {
+    ...sessionWithPage(page),
+    reserveFacebookTarget: async target => {
+      reserved.push(target.targetKey);
+      return false;
+    },
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.data?.publicationStatus, 'SKIPPED_DUPLICATE');
+  assert.equal(result.data?.deduplicated, true);
+  assert.equal(result.data?.groupsRequested, 2);
+  assert.equal(result.data?.groupsPosted, 0);
+  assert.equal(navigations, 0);
+  assert.equal(reserved.length, 2);
+});
+
 function sessionWithPage(page: BrowserPage): PlatformSession {
   return { profileId: 'profile-test', page };
 }

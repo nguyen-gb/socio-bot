@@ -83,7 +83,12 @@ export async function navigatePlatformUrl(
       }
     }
 
-    await page.waitForLoadState?.('domcontentloaded', { timeout: Math.min(timeoutMs, 15_000) }).catch(() => undefined);
+    const readyBeforeWait = page.evaluate
+      ? await page.evaluate(() => document.readyState).catch(() => undefined)
+      : undefined;
+    if (readyBeforeWait !== 'interactive' && readyBeforeWait !== 'complete') {
+      await page.waitForLoadState?.('domcontentloaded', { timeout: Math.min(timeoutMs, 15_000) }).catch(() => undefined);
+    }
     await page.waitForTimeout?.(350);
 
     if (page.url().startsWith('chrome-error://') || await hasPlatformErrorSurface(page)) {
@@ -105,15 +110,21 @@ export async function gotoPlatformPage(
   page: BrowserPage,
   url: string,
   fallbackUrl?: string,
-  options: { timeoutMs?: number } = {},
+  options: { timeoutMs?: number; acceptInteractiveAfterMs?: number; settleMinMs?: number; settleMaxMs?: number } = {},
 ): Promise<unknown> {
   const timeoutMs = options.timeoutMs ?? 45_000;
+  const readyOptions = {
+    timeoutMs,
+    acceptInteractiveAfterMs: options.acceptInteractiveAfterMs,
+    settleMinMs: options.settleMinMs,
+    settleMaxMs: options.settleMaxMs,
+  };
   try {
     const result = await navigatePlatformUrl(page, url, {
       waitUntil: 'domcontentloaded',
       timeoutMs,
     });
-    await waitForPlatformPageReady(page, { timeoutMs });
+    await waitForPlatformPageReady(page, readyOptions);
     if (await hasPlatformErrorSurface(page) && !(await retryPlatformPageReload(page, timeoutMs))) {
       throw new Error(`Trang không tải được sau khi click Reload: ${url}`);
     }
@@ -132,7 +143,7 @@ export async function gotoPlatformPage(
       }
     }
     if ((isNavigationRace(error) || isNavigationTimeout(error)) && isSamePlatformRoute(page.url(), url)) {
-      await waitForPlatformPageReady(page, { timeoutMs });
+      await waitForPlatformPageReady(page, readyOptions);
       return undefined;
     }
     if (!fallbackUrl || fallbackUrl === url || !isHttpResponseCodeFailure(error)) {
@@ -151,7 +162,7 @@ export async function gotoPlatformPage(
           waitUntil: 'domcontentloaded',
           timeoutMs,
         });
-        await waitForPlatformPageReady(page, { timeoutMs });
+        await waitForPlatformPageReady(page, readyOptions);
         if (await hasPlatformErrorSurface(page) && !(await retryPlatformPageReload(page, timeoutMs))) {
           throw new Error(`Trang không tải được sau khi click Reload: ${fallbackUrl}`);
         }
@@ -165,7 +176,7 @@ export async function gotoPlatformPage(
           return undefined;
         }
         if (isNavigationRace(retryError) && isSamePlatformRoute(page.url(), fallbackUrl)) {
-          await waitForPlatformPageReady(page, { timeoutMs });
+          await waitForPlatformPageReady(page, readyOptions);
           return undefined;
         }
         if (!isNavigationRace(retryError) || attempt === 2) throw retryError;
@@ -263,10 +274,11 @@ export async function hasPlatformErrorSurface(page: BrowserPage): Promise<boolea
  */
 export async function waitForPlatformPageReady(
   page: BrowserPage,
-  options: { timeoutMs?: number } = {},
+  options: { timeoutMs?: number; acceptInteractiveAfterMs?: number; settleMinMs?: number; settleMaxMs?: number } = {},
 ): Promise<void> {
   const timeoutMs = options.timeoutMs ?? 45_000;
-  const deadline = Date.now() + timeoutMs;
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
   const remaining = () => Math.max(1, deadline - Date.now());
   let loadStateError: unknown;
   let loadMilestoneComplete = !page.waitForLoadState;
@@ -284,7 +296,10 @@ export async function waitForPlatformPageReady(
       if (typeof snapshot === 'string') return snapshot === 'complete';
       if (!snapshot || typeof snapshot !== 'object') return true;
       const value = snapshot as { readyState?: unknown; href?: unknown; timeOrigin?: unknown };
-      if (value.readyState !== 'complete') return false;
+      const interactiveReady = options.acceptInteractiveAfterMs !== undefined
+        && value.readyState === 'interactive'
+        && Date.now() - startedAt >= options.acceptInteractiveAfterMs;
+      if (value.readyState !== 'complete' && !interactiveReady) return false;
       if (typeof value.href === 'string' && typeof value.timeOrigin === 'number') {
         documentKey = `${value.timeOrigin}:${value.href}`;
       }
@@ -341,10 +356,9 @@ export async function waitForPlatformPageReady(
   }
 
   if (page.waitForTimeout) {
-    const settleMs = randomInteger(
-      PLATFORM_HUMAN_SETTLE_MIN_MS,
-      PLATFORM_HUMAN_SETTLE_MAX_MS,
-    );
+    const settleMinMs = options.settleMinMs ?? PLATFORM_HUMAN_SETTLE_MIN_MS;
+    const settleMaxMs = Math.max(settleMinMs, options.settleMaxMs ?? PLATFORM_HUMAN_SETTLE_MAX_MS);
+    const settleMs = randomInteger(settleMinMs, settleMaxMs);
     await page.waitForTimeout(settleMs);
   }
   if (documentKey) settledPlatformDocuments.set(page, documentKey);

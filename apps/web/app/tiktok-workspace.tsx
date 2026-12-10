@@ -67,6 +67,19 @@ function reportEntries(task?: TaskItem): TikTokReportEntry[] {
   return entries.filter((entry): entry is TikTokReportEntry => Boolean(entry && typeof entry === 'object'));
 }
 
+function latestReportEntries(task?: TaskItem): TikTokReportEntry[] {
+  if (!task) return [];
+  if (['DRAFT', 'SCHEDULED', 'QUEUED', 'PAUSED'].includes(task.status) && (task.attemptCount ?? 0) === 0) return [];
+  const byTarget = new Map<string, TikTokReportEntry>();
+  for (const entry of reportEntries(task)) {
+    const target = entry.videoUrl ?? entry.postUrl ?? entry.profileUrl ?? entry.username ?? '__generic__';
+    const key = `${entry.action ?? ''}|${target}`;
+    byTarget.delete(key);
+    byTarget.set(key, entry);
+  }
+  return [...byTarget.values()];
+}
+
 function reportTarget(entry: TikTokReportEntry): ReactNode {
   // Prefer the most specific target. A video report can also contain the
   // creator profile, but the report row should take the user to the exact
@@ -401,7 +414,7 @@ export default function TikTokWorkspace({ accounts, canOperate, canAdmin, onNavi
   const selectedResults = resultVideos(selectedCampaign);
   const selectedSourceAccount = selectedCampaign?.account.id ?? tiktokAccounts[0]?.id;
   const selectedCount = selectedVideoUrls.length;
-  const selectedReportEntries = selectedGroup?.tasks.flatMap(reportEntries) ?? [];
+  const selectedReportEntries = selectedGroup?.tasks.flatMap(latestReportEntries) ?? [];
   const runningCount = taskCampaigns.filter(campaign => ['RUNNING', 'QUEUED', 'SCHEDULED'].includes(campaign.status)).length;
   const failedCount = taskCampaigns.filter(campaign => ['FAILED', 'REQUIRES_ACTION'].includes(campaign.status)).length;
   const completedCount = taskCampaigns.filter(campaign => campaign.status === 'SUCCEEDED').length;

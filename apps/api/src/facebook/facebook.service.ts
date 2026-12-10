@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
-import { commentFacebookGroupPostsSchema, messageFacebookReactorsSchema, normalizeFacebookGroupUrl, normalizeFacebookPostUrl, normalizeFacebookProfileUrl, randomIntervalSeconds, replyFacebookPostCommentsSchema, scanFacebookPostCommentsSchema, syncFacebookGroupsSchema, type CommentFacebookGroupPostsInput, type FacebookGroupCollectionInput, type FacebookOptInRecipientInput, type IntervalRangeInput, type JoinFacebookGroupsInput, type MessageFacebookRecipientsInput, type MessageFacebookReactorsInput, type PostFacebookGroupsInput, type ReplyFacebookPostCommentsInput, type RetryFacebookCampaignInput, type ScanFacebookPostCommentsInput, type SyncFacebookGroupsInput } from '@socio/contracts';
+import { MAX_FACEBOOK_CROSS_POST_ADDITIONAL_GROUPS, commentFacebookGroupPostsSchema, messageFacebookReactorsSchema, normalizeFacebookGroupUrl, normalizeFacebookPostUrl, normalizeFacebookProfileUrl, randomIntervalSeconds, replyFacebookPostCommentsSchema, scanFacebookPostCommentsSchema, syncFacebookGroupsSchema, type CommentFacebookGroupPostsInput, type FacebookGroupCollectionInput, type FacebookOptInRecipientInput, type IntervalRangeInput, type JoinFacebookGroupsInput, type MessageFacebookRecipientsInput, type MessageFacebookReactorsInput, type PostFacebookGroupsInput, type ReplyFacebookPostCommentsInput, type RetryFacebookCampaignInput, type ScanFacebookPostCommentsInput, type SyncFacebookGroupsInput } from '@socio/contracts';
 import { Prisma, type TaskStatus } from '@socio/database';
 import { PrismaService } from '../database/prisma.service';
 import { TasksService } from '../tasks/tasks.service';
@@ -23,6 +23,12 @@ export function retrySafety(task: { status: string; attemptCount: number; runs: 
 }
 
 interface PostTarget { accountId: string; groupUrl: string }
+export interface BatchedPostTarget {
+  accountId: string;
+  groupUrl: string;
+  groupName?: string;
+  additionalGroups: Array<{ groupUrl: string; groupName?: string }>;
+}
 interface MessageTarget { accountId: string; groupUrl: string; profileUrl?: string; displayName?: string }
 
 function intervalPayload(input: IntervalRangeInput) {
@@ -76,6 +82,87 @@ export function distributePostTargets(
     targets: assignments.sort((left, right) => left.order - right.order).map(({ accountId, groupUrl }) => ({ accountId, groupUrl })),
     unassigned: unassigned.sort((left, right) => left.order - right.order).map(item => item.groupUrl),
   };
+}
+
+export function batchPostTargets(
+  targets: PostTarget[],
+  maxAdditionalGroups: number,
+  resolveGroupName?: (accountId: string, groupUrl: string) => string | undefined,
+): BatchedPostTarget[] {
+  const resolveTarget = (accountId: string, groupUrl: string) => {
+    const trimmed = resolveGroupName?.(accountId, groupUrl)?.trim();
+    return { groupUrl, ...(trimmed ? { groupName: trimmed } : {}) };
+  };
+  if (maxAdditionalGroups <= 0) {
+    return targets.map(target => ({
+      accountId: target.accountId,
+      ...resolveTarget(target.accountId, target.groupUrl),
+      additionalGroups: [],
+    }));
+  }
+
+  const byAccount = new Map<string, Array<{ groupUrl: string; groupName?: string }>>();
+  for (const target of targets) {
+    const list = byAccount.get(target.accountId) ?? [];
+    list.push(resolveTarget(target.accountId, target.groupUrl));
+    byAccount.set(target.accountId, list);
+  }
+
+  const batchSize = 1 + maxAdditionalGroups;
+  const perAccountBatches: BatchedPostTarget[][] = [];
+
+  for (const [accountId, items] of byAccount) {
+    const batchCount = Math.ceil(items.length / batchSize);
+    const unnamed = items.filter(item => !item.groupName);
+    const named = items.filter(item => Boolean(item.groupName));
+    const batches: BatchedPostTarget[] = [];
+
+    if (!unnamed.length || !named.length) {
+      for (let offset = 0; offset < items.length; offset += batchSize) {
+        const chunk = items.slice(offset, offset + batchSize);
+        const primary = chunk[0]!;
+        batches.push({
+          accountId,
+          ...primary,
+          additionalGroups: chunk.slice(1),
+        });
+      }
+    } else {
+      // Unnamed groups cannot be looked up by name in Facebook's Add Groups picker,
+      // so place them into primary slots first (opened directly by URL) and fill
+      // additionalGroups with named groups.
+      const primaries = [
+        ...unnamed.slice(0, batchCount),
+        ...named.slice(0, Math.max(0, batchCount - unnamed.length)),
+      ];
+      const usedNamedAsPrimary = Math.max(0, batchCount - unnamed.length);
+      const remainingPool = [
+        ...named.slice(usedNamedAsPrimary),
+        ...unnamed.slice(batchCount),
+      ];
+      let poolCursor = 0;
+      for (const primary of primaries) {
+        const additionalGroups = remainingPool.slice(poolCursor, poolCursor + maxAdditionalGroups);
+        poolCursor += additionalGroups.length;
+        batches.push({
+          accountId,
+          ...primary,
+          additionalGroups,
+        });
+      }
+    }
+    perAccountBatches.push(batches);
+  }
+
+  const maxBatches = Math.max(0, ...perAccountBatches.map(list => list.length));
+  const interleaved: BatchedPostTarget[] = [];
+  for (let round = 0; round < maxBatches; round += 1) {
+    for (const batches of perAccountBatches) {
+      const batch = batches[round];
+      if (batch) interleaved.push(batch);
+    }
+  }
+  return interleaved;
 }
 
 @Injectable()
@@ -200,13 +287,13 @@ export class FacebookService {
     return this.createCampaign(organizationId, input, 'JOIN', targets, undefined, createdByUserId);
   }
 
-  async post(organizationId: string, input: PostFacebookGroupsInput, createdByUserId?: string) {
+  async post(organizationId: string, input: Omit<PostFacebookGroupsInput, 'crossPostEnabled'> & { crossPostEnabled?: boolean }, createdByUserId?: string) {
     const existing = await this.existing(organizationId, input.idempotencyKey);
     if (existing) return existing;
     await validateFacebookImages(this.prisma, organizationId, input.mediaAssetIds);
     const accounts = await this.selectedAccounts(organizationId, input.accountIds);
     let groupUrls: string[];
-    let memberships: PostTarget[];
+    let memberships: Array<PostTarget & { groupName?: string | null }>;
     let collectionSnapshot: { collectionIds: string[]; collectionNames: string[] } | undefined;
     if (input.selection !== 'ALL') {
       if (input.selection === 'CUSTOM') {
@@ -227,14 +314,14 @@ export class FacebookService {
       }
       memberships = await this.prisma.facebookGroupMembership.findMany({
         where: { organizationId, accountId: { in: accounts.map(account => account.id) }, groupUrl: { in: groupUrls } },
-        select: { accountId: true, groupUrl: true }, orderBy: [{ accountId: 'asc' }, { groupUrl: 'asc' }],
+        select: { accountId: true, groupUrl: true, groupName: true }, orderBy: [{ accountId: 'asc' }, { groupUrl: 'asc' }],
       });
       const available = new Set(memberships.map(group => group.groupUrl));
       if (groupUrls.some(url => !available.has(url))) throw new BadRequestException('Một số nhóm được chọn không có trong danh sách của các profile đã chọn. Hãy tải lại danh sách nhóm.');
     } else {
       memberships = await this.prisma.facebookGroupMembership.findMany({
         where: { organizationId, accountId: { in: accounts.map(account => account.id) }, status: 'JOINED' },
-        select: { accountId: true, groupUrl: true }, orderBy: [{ groupUrl: 'asc' }, { accountId: 'asc' }],
+        select: { accountId: true, groupUrl: true, groupName: true }, orderBy: [{ groupUrl: 'asc' }, { accountId: 'asc' }],
       });
       groupUrls = [...new Set(memberships.map(group => group.groupUrl))];
     }
@@ -243,8 +330,22 @@ export class FacebookService {
     if (input.selection !== 'ALL' && distribution.unassigned.length) {
       throw new BadRequestException(`Không thể phân phối đủ ${groupUrls.length} nhóm với giới hạn ${input.maxGroupsPerAccount} nhóm/account. Hãy chọn thêm account, tăng giới hạn hoặc giảm số nhóm.`);
     }
-    const targets = distribution.targets;
-    if (!targets.length) throw new BadRequestException('Không có nhóm nào có thể phân phối cho các account đã chọn.');
+    if (!distribution.targets.length) throw new BadRequestException('Không có nhóm nào có thể phân phối cho các account đã chọn.');
+    if (distribution.targets.length > 500) throw new BadRequestException('Một chiến dịch tối đa 500 cặp account/nhóm. Hãy chia thành các chiến dịch nhỏ hơn.');
+    const groupNameByAccountUrl = new Map<string, string>();
+    const groupNameByUrl = new Map<string, string>();
+    for (const membership of memberships) {
+      const name = membership.groupName?.trim();
+      if (!name) continue;
+      groupNameByAccountUrl.set(`${membership.accountId}|${membership.groupUrl}`, name);
+      if (!groupNameByUrl.has(membership.groupUrl)) groupNameByUrl.set(membership.groupUrl, name);
+    }
+    const maxAdditionalGroups = input.crossPostEnabled === false ? 0 : MAX_FACEBOOK_CROSS_POST_ADDITIONAL_GROUPS;
+    const targets = batchPostTargets(
+      distribution.targets,
+      maxAdditionalGroups,
+      (accountId, groupUrl) => groupNameByAccountUrl.get(`${accountId}|${groupUrl}`) ?? groupNameByUrl.get(groupUrl),
+    );
     return this.createCampaign(organizationId, input, 'POST', targets, { groupUrls, ...collectionSnapshot }, createdByUserId);
   }
 
@@ -391,11 +492,14 @@ export class FacebookService {
         if (claimedTask.count !== 1) throw new ConflictException('Một tác vụ đã thay đổi. Tải lại chiến dịch.');
       }
     });
-    for (const { task, scheduledAt } of dispatches) {
-      try { await this.temporal.startTask(task.id, task.workflowId!, scheduledAt); }
-      catch (error) {
-        await this.prisma.task.update({ where: { id: task.id }, data: { lastError: `Workflow dispatch pending: ${error instanceof Error ? error.message : String(error)}` } });
-      }
+    for (let offset = 0; offset < dispatches.length; offset += 20) {
+      const chunk = dispatches.slice(offset, offset + 20);
+      await Promise.all(chunk.map(async ({ task, scheduledAt }) => {
+        try { await this.temporal.startTask(task.id, task.workflowId!, scheduledAt); }
+        catch (error) {
+          await this.prisma.task.update({ where: { id: task.id }, data: { lastError: `Workflow dispatch pending: ${error instanceof Error ? error.message : String(error)}` } });
+        }
+      }));
     }
     return this.prisma.facebookCampaign.findUniqueOrThrow({ where: { id }, include: campaignInclude });
   }
@@ -497,9 +601,12 @@ export class FacebookService {
   }
 
   private async dispatch(tasks: Array<{ id: string; workflowId: string; scheduledAt: Date }>) {
-    for (const task of tasks) {
-      try { await this.temporal.startTask(task.id, task.workflowId, task.scheduledAt); }
-      catch (error) { await this.prisma.task.updateMany({ where: { id: task.id, workflowId: task.workflowId, status: 'SCHEDULED' }, data: { lastError: `Workflow dispatch pending: ${error instanceof Error ? error.message : String(error)}` } }); }
+    for (let offset = 0; offset < tasks.length; offset += 20) {
+      const chunk = tasks.slice(offset, offset + 20);
+      await Promise.all(chunk.map(async (task) => {
+        try { await this.temporal.startTask(task.id, task.workflowId, task.scheduledAt); }
+        catch (error) { await this.prisma.task.updateMany({ where: { id: task.id, workflowId: task.workflowId, status: 'SCHEDULED' }, data: { lastError: `Workflow dispatch pending: ${error instanceof Error ? error.message : String(error)}` } }); }
+      }));
     }
   }
 
@@ -553,19 +660,32 @@ export class FacebookService {
 
   private async createCampaign(
     organizationId: string,
-    input: JoinFacebookGroupsInput | PostFacebookGroupsInput,
+    input: JoinFacebookGroupsInput | (Omit<PostFacebookGroupsInput, 'crossPostEnabled'> & { crossPostEnabled?: boolean }),
     kind: 'JOIN' | 'POST',
-    targets: Array<{ accountId: string; groupUrl: string }>,
+    targets: Array<PostTarget | BatchedPostTarget>,
     postSnapshot?: { groupUrls: string[]; collectionIds?: string[]; collectionNames?: string[] },
     createdByUserId?: string,
   ) {
     if (targets.length > 500) throw new BadRequestException('Một chiến dịch tối đa 500 cặp account/nhóm. Hãy chia thành các chiến dịch nhỏ hơn.');
+    const timing = intervalPayload(input);
     const taskCreates = targets.map((target) => {
       const id = randomUUID();
+      const batched = 'additionalGroups' in target ? target : undefined;
       return {
         id, organizationId, accountId: target.accountId, idempotencyKey: `facebook:${id}`, workflowId: `task/${id}`,
         platform: 'FACEBOOK' as const, action: kind === 'JOIN' ? 'JOIN_FACEBOOK_GROUP' : 'POST_FACEBOOK_GROUP',
-        payload: { groupUrl: target.groupUrl, ...('text' in input ? { text: input.text, mediaAssetIds: input.mediaAssetIds ?? [] } : {}) },
+        payload: {
+          groupUrl: target.groupUrl,
+          ...(batched?.groupName ? { groupName: batched.groupName } : {}),
+          ...(batched?.additionalGroups.length ? { additionalGroups: batched.additionalGroups } : {}),
+          ...('text' in input ? {
+            text: input.text,
+            mediaAssetIds: input.mediaAssetIds ?? [],
+            intervalSeconds: timing.intervalSeconds,
+            ...(timing.intervalMinSeconds == null ? {} : { intervalMinSeconds: timing.intervalMinSeconds }),
+            ...(timing.intervalMaxSeconds == null ? {} : { intervalMaxSeconds: timing.intervalMaxSeconds }),
+          } : {}),
+        },
         maxAttempts: 1,
         status: 'DRAFT' as const,
         approvalStatus: 'PENDING' as const,
@@ -573,9 +693,10 @@ export class FacebookService {
     });
     const data = {
       organizationId, idempotencyKey: input.idempotencyKey, name: input.name, kind, createdByUserId,
-      payload: { ...intervalPayload(input), ...('text' in input ? {
+      payload: { ...timing, ...('text' in input ? {
         text: input.text, mediaAssetIds: input.mediaAssetIds ?? [], selection: input.selection,
         maxGroupsPerAccount: input.maxGroupsPerAccount,
+        crossPostEnabled: input.crossPostEnabled !== false,
         ...(postSnapshot ? {
           groupUrls: postSnapshot.groupUrls,
           ...(postSnapshot.collectionIds ? { collectionIds: postSnapshot.collectionIds } : {}),

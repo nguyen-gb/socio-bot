@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { distributeMessageTargets, distributePostTargets, distributeReplyCounts, FacebookService, retrySafety } from './facebook.service';
+import { batchPostTargets, distributeMessageTargets, distributePostTargets, distributeReplyCounts, FacebookService, retrySafety } from './facebook.service';
 
 const account = (id: string) => ({ id, username: id, browserProfile: { sessions: [] }, proxyBinding: null });
 
@@ -101,18 +101,24 @@ test('post distributes unique groups round-robin with an independent per-account
   const context = setup();
   await context.service.post('org', { name: 'Post', idempotencyKey: 'test-key', accountIds: [], selection: 'ALL', maxGroupsPerAccount: 2, text: 'Frozen post', intervalSeconds: 60 });
   const jobs = context.data().tasks.create;
-  assert.deepEqual(jobs.map((job: any) => [job.accountId, job.payload.groupUrl]), [
-    ['a', 'https://www.facebook.com/groups/1/'],
-    ['b', 'https://www.facebook.com/groups/2/'],
-    ['a', 'https://www.facebook.com/groups/3/'],
+  assert.deepEqual(jobs.map((job: any) => [job.accountId, job.payload.groupUrl, (job.payload.additionalGroups ?? []).map((g: any) => g.groupUrl)]), [
+    ['a', 'https://www.facebook.com/groups/1/', ['https://www.facebook.com/groups/3/']],
+    ['b', 'https://www.facebook.com/groups/2/', []],
   ]);
   assert.ok(jobs.every((job: any) => job.payload.text === 'Frozen post' && job.status === 'DRAFT' && job.approvalStatus === 'PENDING')); assert.equal(context.starts.length, 0);
   assert.equal(context.data().payload.maxGroupsPerAccount, 2);
+  assert.equal(context.data().payload.crossPostEnabled, true);
 });
 test('post ALL includes all joined groups for selected account', async () => {
   const context = setup(['a']);
   await context.service.post('org', { name: 'Post', idempotencyKey: 'test-key', accountIds: ['a'], selection: 'ALL', maxGroupsPerAccount: 5, text: 'Post', intervalSeconds: 60 });
-  assert.equal(context.data().tasks.create.length, 3);
+  const jobs = context.data().tasks.create;
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0].payload.groupUrl, 'https://www.facebook.com/groups/1/');
+  assert.deepEqual(jobs[0].payload.additionalGroups.map((g: any) => g.groupUrl), [
+    'https://www.facebook.com/groups/2/',
+    'https://www.facebook.com/groups/3/',
+  ]);
   assert.equal(context.starts.length, 0);
 });
 
@@ -123,14 +129,18 @@ test('post CUSTOM uses inventory mapping without imposing a membership-status ga
     assert.equal(input.where.organizationId, 'org'); assert.equal(input.where.status, undefined);
     assert.deepEqual(input.where.accountId.in, ['a', 'b', 'c']);
     assert.deepEqual(input.where.groupUrl.in, urls);
-    return [{ accountId: 'a', groupUrl: urls[0]! }, { accountId: 'a', groupUrl: urls[2]! },
-      { accountId: 'b', groupUrl: urls[1]! }, { accountId: 'b', groupUrl: urls[2]! }];
+    return [{ accountId: 'a', groupUrl: urls[0]!, groupName: 'Group A Only' }, { accountId: 'a', groupUrl: urls[2]!, groupName: 'Shared Group' },
+      { accountId: 'b', groupUrl: urls[1]!, groupName: 'Group B Only' }, { accountId: 'b', groupUrl: urls[2]!, groupName: 'Shared Group' }];
   };
   await context.service.post('org', { name: 'Custom', idempotencyKey: 'custom-key', accountIds: ['a', 'b', 'c'], selection: 'CUSTOM', groupUrls: [...urls, urls[0]!], maxGroupsPerAccount: 2, text: 'Explicit post', intervalSeconds: 60 });
   const jobs = context.data().tasks.create;
-  assert.equal(jobs.length, 3);
-  assert.deepEqual(jobs.filter((job: any) => job.accountId === 'a').map((job: any) => job.payload.groupUrl), [urls[0], urls[2]]);
-  assert.deepEqual(jobs.filter((job: any) => job.accountId === 'b').map((job: any) => job.payload.groupUrl), [urls[1]]);
+  assert.equal(jobs.length, 2);
+  assert.deepEqual(jobs.filter((job: any) => job.accountId === 'a').map((job: any) => [job.payload.groupUrl, job.payload.groupName, job.payload.additionalGroups]), [
+    [urls[0], 'Group A Only', [{ groupUrl: urls[2], groupName: 'Shared Group' }]],
+  ]);
+  assert.deepEqual(jobs.filter((job: any) => job.accountId === 'b').map((job: any) => [job.payload.groupUrl, job.payload.groupName, job.payload.additionalGroups]), [
+    [urls[1], 'Group B Only', undefined],
+  ]);
   assert.equal(jobs.filter((job: any) => job.accountId === 'c').length, 0);
   assert.ok(jobs.every((job: any) => job.status === 'DRAFT' && job.approvalStatus === 'PENDING' && job.action === 'POST_FACEBOOK_GROUP' && job.payload.text === 'Explicit post'));
   assert.deepEqual(context.data().payload.groupUrls, urls);
@@ -172,8 +182,43 @@ test('COLLECTIONS unions overlapping collections, snapshots them and distributes
   assert.deepEqual(context.data().payload.groupUrls, [one, shared, two]);
   assert.deepEqual(context.data().payload.collectionIds, [firstId, secondId]);
   assert.deepEqual(context.data().payload.collectionNames, ['Hải sản', 'Quần áo']);
-  assert.equal(context.data().tasks.create.length, 3);
+  assert.equal(context.data().tasks.create.length, 2);
   assert.equal(context.starts.length, 0);
+});
+
+test('batchPostTargets splits 25 groups into 1+9, 1+9, 1+4 and prioritizes unnamed groups as primaries', () => {
+  const targets = Array.from({ length: 25 }, (_, i) => ({
+    accountId: 'a',
+    groupUrl: `https://www.facebook.com/groups/${i + 1}/`,
+  }));
+  const names = new Map<string, string>(
+    targets
+      .filter((_, i) => i !== 12) // group 13 has no synced groupName
+      .map((t, _idx) => [t.groupUrl, `Group ${t.groupUrl.split('/')[4]}`]),
+  );
+  const batches = batchPostTargets(targets, 9, (_acc, url) => names.get(url));
+  assert.equal(batches.length, 3);
+  assert.equal(batches[0]!.additionalGroups.length, 9);
+  assert.equal(batches[1]!.additionalGroups.length, 9);
+  assert.equal(batches[2]!.additionalGroups.length, 4);
+  // Unnamed group 13 was placed in a primary slot rather than additionalGroups.
+  assert.equal(batches[0]!.groupUrl, 'https://www.facebook.com/groups/13/');
+  assert.equal(batches[0]!.groupName, undefined);
+  assert.ok(batches.every(b => b.additionalGroups.every(g => Boolean(g.groupName))));
+  const allUrls = batches.flatMap(b => [b.groupUrl, ...b.additionalGroups.map(g => g.groupUrl)]);
+  assert.equal(new Set(allUrls).size, 25);
+});
+
+test('post with crossPostEnabled: false creates one task per group', async () => {
+  const context = setup(['a', 'b']);
+  await context.service.post('org', {
+    name: 'Single post', idempotencyKey: 'single-key', accountIds: ['a', 'b'],
+    selection: 'ALL', maxGroupsPerAccount: 2, crossPostEnabled: false, text: 'Post', intervalSeconds: 60,
+  });
+  const jobs = context.data().tasks.create;
+  assert.equal(jobs.length, 3);
+  assert.ok(jobs.every((job: any) => job.payload.additionalGroups === undefined));
+  assert.equal(context.data().payload.crossPostEnabled, false);
 });
 
 test('COLLECTIONS rejects missing or inaccessible collections before campaign creation', async () => {
