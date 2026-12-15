@@ -236,6 +236,8 @@ export class LoginSessionActivities {
 
         await cancellableDelay(1_500);
         let iteration = 0;
+        let lastAuthCheckAt = 0;
+        let lastCheckedUrl = '';
         let reportedStatus = requestedSession.profile.account.status;
         while (true) {
           Context.current().heartbeat({
@@ -253,15 +255,22 @@ export class LoginSessionActivities {
           const platformPage = this.gateway.getPlatformPage(requestedSession.id, localizedHomeUrl);
           let status = reportedStatus;
           if (platformPage) {
-            const checking = { ...managed, page: platformPage };
-            try {
-              const authenticated = await withDeadline(isPlatformAuthenticated(checking, platform), 10_000, 'Browser login check timed out');
-              if (!authenticated && platform === 'TIKTOK') await this.logTikTokAuthenticationDiagnostics(checking);
-              status = authenticated ? 'READY' : await withDeadline(isPlatformChallenged(checking, platform), 5_000, 'Browser challenge check timed out') ? 'CHALLENGED' : 'LOGIN_REQUIRED';
-            } catch (error) {
-              if (!platformPage.isClosed() && !managed.signal?.aborted) {
-                const message = error instanceof Error ? error.message : String(error);
-                this.logger.warn(`Interactive login status check skipped during navigation: ${message}`);
+            const currentUrl = typeof platformPage.url === 'function' ? platformPage.url() : '';
+            const now = Date.now();
+            const authCheckIntervalMs = currentUrl !== lastCheckedUrl ? 0 : reportedStatus === 'READY' ? 10_000 : 2_000;
+            if (iteration === 0 || now - lastAuthCheckAt >= authCheckIntervalMs) {
+              lastAuthCheckAt = now;
+              lastCheckedUrl = currentUrl;
+              const checking = { ...managed, page: platformPage };
+              try {
+                const authenticated = await withDeadline(isPlatformAuthenticated(checking, platform), 10_000, 'Browser login check timed out');
+                if (!authenticated && platform === 'TIKTOK') await this.logTikTokAuthenticationDiagnostics(checking);
+                status = authenticated ? 'READY' : await withDeadline(isPlatformChallenged(checking, platform), 5_000, 'Browser challenge check timed out') ? 'CHALLENGED' : 'LOGIN_REQUIRED';
+              } catch (error) {
+                if (!platformPage.isClosed() && !managed.signal?.aborted) {
+                  const message = error instanceof Error ? error.message : String(error);
+                  this.logger.warn(`Interactive login status check skipped during navigation: ${message}`);
+                }
               }
             }
           }

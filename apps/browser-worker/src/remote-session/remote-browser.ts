@@ -23,8 +23,9 @@ export class RemoteBrowser {
   private inputViewport = { width: 1280, height: 720 };
   private viewportRefresh?: Promise<void>;
   private viewportCheckedAt = 0;
+  private lastFrameAckAt = 0;
   private onPage = (page: Page) => { this.track(page); void this.run(() => this.activate(page)).catch(() => undefined); };
-  constructor(page: Page, private emit: (message: { type: string; [key: string]: unknown }) => void, private release: (cdp: CDPSession) => Promise<void>) {
+  constructor(page: Page, private emit: (message: { type: string; [key: string]: unknown }) => unknown, private release: (cdp: CDPSession) => Promise<void>) {
     this.context = page.context();
     this.files = new RemoteFileChooser(emit, () => this.activeId);
   }
@@ -39,7 +40,7 @@ export class RemoteBrowser {
     await this.activate(page);
     // Status polling must never hold up keyboard/mouse input, or accumulate
     // behind a slow tab title/navigation request.
-    this.timer = setInterval(() => { void this.state().catch(() => undefined); }, 1000);
+    this.timer = setInterval(() => { void this.state().catch(() => undefined); }, 2500);
     this.timer.unref();
   }
   private track(page: Page): string {
@@ -64,6 +65,7 @@ export class RemoteBrowser {
       await withDeadline(this.cdp.detach(), 2000, 'Detach timed out').catch(() => undefined);
     }
     this.activeId = id;
+    this.lastFrameAckAt = 0;
     this.emit({ type: 'tabChanging', activeTabId: id });
     // Never overwrite the browser's configured or native viewport with 1280x720:
     // doing so contradicts desktop/native window dimensions while screencast
@@ -78,12 +80,15 @@ export class RemoteBrowser {
     const cdp = await this.context.newCDPSession(page); this.cdp = cdp;
     await this.refreshInputViewport(page, true);
     cdp.on('Page.screencastFrame', event => {
-      void cdp.send('Page.screencastFrameAck', { sessionId: event.sessionId }).catch(() => undefined);
       // A headed Chrome window can finish maximizing after the session starts,
       // and users can resize it later. Keep input coordinates tied to the live
       // CSS viewport via CDP without running page.evaluate inside the document.
       void this.refreshInputViewport(page);
-      if (!this.disposed && this.cdp === cdp) this.emit({
+      if (this.disposed || this.cdp !== cdp) {
+        void cdp.send('Page.screencastFrameAck', { sessionId: event.sessionId }).catch(() => undefined);
+        return;
+      }
+      const delivered = this.emit({
         type: 'frame',
         tabId: id,
         data: event.data,
@@ -92,12 +97,32 @@ export class RemoteBrowser {
         inputWidth: this.inputViewport.width,
         inputHeight: this.inputViewport.height,
       });
+      void this.acknowledgeScreencastFrame(cdp, event.sessionId, delivered);
     });
-    await cdp.send('Page.startScreencast', { format: 'jpeg', quality: 72, maxWidth: 1280, maxHeight: 720, everyNthFrame: 1 });
+    await cdp.send('Page.startScreencast', { format: 'jpeg', quality: 60, maxWidth: 1280, maxHeight: 720, everyNthFrame: 2 });
     await this.state(true);
   }
+  private async acknowledgeScreencastFrame(
+    cdp: CDPSession,
+    sessionId: number,
+    delivered: unknown,
+  ): Promise<void> {
+    if (delivered && typeof (delivered as PromiseLike<unknown>).then === 'function') {
+      await Promise.race([
+        Promise.resolve(delivered).catch(() => undefined),
+        new Promise<void>((resolve) => setTimeout(resolve, 400)),
+      ]);
+    }
+    const waitMs = 55 - (Date.now() - this.lastFrameAckAt);
+    if (waitMs > 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
+    }
+    if (this.disposed || this.cdp !== cdp) return;
+    this.lastFrameAckAt = Date.now();
+    await cdp.send('Page.screencastFrameAck', { sessionId }).catch(() => undefined);
+  }
   private async refreshInputViewport(page: Page, force = false): Promise<void> {
-    if (!force && (Date.now() - this.viewportCheckedAt < 1000 || this.viewportRefresh)) return;
+    if (!force && (Date.now() - this.viewportCheckedAt < 4000 || this.viewportRefresh)) return;
     this.viewportCheckedAt = Date.now();
     const refresh = (async () => {
       const metrics = await this.cdp?.send('Page.getLayoutMetrics').catch(() => undefined) as

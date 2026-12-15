@@ -36,6 +36,8 @@ export function RemoteViewport({ enabled, inputSize, send, children, onOpenNetwo
     if (!element || !enabled) return;
     let pointer: number | undefined;
     let animation = 0;
+    let moveTimer: ReturnType<typeof setTimeout> | undefined;
+    let lastMoveSentAt = 0;
     let move: { x: number; y: number; ctrl: boolean; alt: boolean; meta: boolean; shift: boolean } | undefined;
     let wheel: { x: number; y: number; deltaX: number; deltaY: number } | undefined;
     const contentRect = () => {
@@ -60,14 +62,35 @@ export function RemoteViewport({ enabled, inputSize, send, children, onOpenNetwo
       const rect = contentRect();
       return { x: clamp((event.clientX - rect.left) / rect.width), y: clamp((event.clientY - rect.top) / rect.height) };
     };
+    const clearScheduled = () => {
+      if (animation) { cancelAnimationFrame(animation); animation = 0; }
+      if (moveTimer !== undefined) { clearTimeout(moveTimer); moveTimer = undefined; }
+    };
     const flush = () => {
-      cancelAnimationFrame(animation); animation = 0;
-      if (move) { send({ type: 'mouse', action: 'move', ...move }); move = undefined; }
+      clearScheduled();
+      if (move) { send({ type: 'mouse', action: 'move', ...move }); move = undefined; lastMoveSentAt = Date.now(); }
       if (wheel) { send({ type: 'wheel', ...wheel }); wheel = undefined; }
     };
-    const schedule = () => { if (!animation) animation = requestAnimationFrame(flush); };
+    const schedule = () => {
+      if (pointer !== undefined || wheel) {
+        if (moveTimer !== undefined) { clearTimeout(moveTimer); moveTimer = undefined; }
+        if (!animation) animation = requestAnimationFrame(flush);
+        return;
+      }
+      if (animation || moveTimer !== undefined) return;
+      const waitMs = Math.max(0, 33 - (Date.now() - lastMoveSentAt));
+      if (waitMs === 0) {
+        animation = requestAnimationFrame(flush);
+      } else {
+        moveTimer = setTimeout(() => {
+          moveTimer = undefined;
+          if (!animation) animation = requestAnimationFrame(flush);
+        }, waitMs);
+      }
+    };
     const release = () => {
-      cancelAnimationFrame(animation); animation = 0; move = undefined; wheel = undefined;
+      clearScheduled();
+      move = undefined; wheel = undefined;
       const captured = pointer; pointer = undefined;
       send({ type: 'release' });
       if (captured !== undefined && element.hasPointerCapture(captured)) element.releasePointerCapture(captured);

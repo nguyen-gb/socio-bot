@@ -855,3 +855,51 @@ test('proxyLocaleEnvironment preserves coordinates and refreshProxyLocaleEnviron
   );
   assert.deepEqual(fallback, { environment: saved });
 });
+
+test('isPlatformChallenged skips body.innerText on large DOMs while still detecting dialogs and short interstitials', async () => {
+  let innerTextReads = 0;
+  let mockBodyText = 'x'.repeat(8_001);
+  let mockDialogs: Array<{ innerText: string; getClientRects: () => number[] }> = [];
+
+  const session = {
+    profileId: 'profile',
+    slot: 0,
+    page: {
+      url: () => 'https://www.facebook.com/',
+      locator: () => ({ first: () => ({ isVisible: async () => false }) }),
+      evaluate: async (fn: (platformName?: string) => unknown, platformName?: string) => {
+        const previousDocument = (globalThis as { document?: unknown }).document;
+        const previousWindow = (globalThis as { window?: unknown }).window;
+        (globalThis as { window?: unknown }).window = {
+          getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
+        };
+        (globalThis as { document?: unknown }).document = {
+          title: 'Facebook',
+          querySelectorAll: () => mockDialogs,
+          body: {
+            get textContent() { return mockBodyText; },
+            get innerText() { innerTextReads += 1; return mockBodyText; },
+          },
+        };
+        try {
+          return fn(platformName);
+        } finally {
+          (globalThis as { document?: unknown }).document = previousDocument;
+          (globalThis as { window?: unknown }).window = previousWindow;
+        }
+      },
+    },
+  };
+
+  assert.equal(await isPlatformChallenged(session as never, 'FACEBOOK'), false);
+  assert.equal(innerTextReads, 0);
+
+  mockDialogs = [{ innerText: 'Security check required', getClientRects: () => [1] }];
+  assert.equal(await isPlatformChallenged(session as never, 'FACEBOOK'), true);
+  assert.equal(innerTextReads, 0);
+
+  mockDialogs = [];
+  mockBodyText = 'Verify to continue';
+  assert.equal(await isPlatformChallenged(session as never, 'FACEBOOK'), true);
+  assert.equal(innerTextReads, 1);
+});

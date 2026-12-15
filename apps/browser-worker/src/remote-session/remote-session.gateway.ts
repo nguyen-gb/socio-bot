@@ -19,6 +19,7 @@ interface RegisteredSession {
   lastCommandError?: { message: string; at: number };
   relayFrames?: LatestFrame;
   pendingMove?: { raw: string; targetTabId?: string };
+  pendingWheel?: { x: number; y: number; deltaX: number; deltaY: number; targetTabId?: string };
 }
 
 interface InputViewport {
@@ -47,8 +48,8 @@ export class RemoteSessionGateway implements OnModuleDestroy {
   private readonly relayedClients = new Map<string, Set<WebSocket>>();
   private readonly frameWriters = new WeakMap<WebSocket, LatestFrame>();
 
-  private sendFrame(client: WebSocket, frame: string) {
-    if (client.readyState !== WebSocket.OPEN) return;
+  private sendFrame(client: WebSocket, frame: string): Promise<void> {
+    if (client.readyState !== WebSocket.OPEN) return Promise.resolve();
     let writer = this.frameWriters.get(client);
     if (!writer) {
       writer = new LatestFrame(data => new Promise<void>((resolve, reject) => {
@@ -59,6 +60,7 @@ export class RemoteSessionGateway implements OnModuleDestroy {
       client.once('close', () => writer!.close());
     }
     writer.offer(frame);
+    return writer.whenIdle();
   }
 
   constructor(config: ConfigService<WorkerEnvironment, true>, @Optional() private readonly uploads?: RemoteUploadService) {
@@ -133,9 +135,13 @@ export class RemoteSessionGateway implements OnModuleDestroy {
         const width = typeof message['inputWidth'] === 'number' ? message['inputWidth'] : undefined;
         const height = typeof message['inputHeight'] === 'number' ? message['inputHeight'] : undefined;
         if (width && height) this.inputViewports.set(browser.cdp, { width, height });
-        for (const client of registered.clients) this.sendFrame(client, encoded);
-        registered.relayFrames?.offer(encoded);
-        return;
+        const waits: Array<Promise<void>> = [];
+        for (const client of registered.clients) waits.push(this.sendFrame(client, encoded));
+        if (registered.relayFrames) {
+          registered.relayFrames.offer(encoded);
+          waits.push(registered.relayFrames.whenIdle());
+        }
+        return waits.length ? Promise.all(waits).then(() => undefined) : undefined;
       }
       for (const client of registered.clients) if (client.readyState === WebSocket.OPEN
         && (message['type'] !== 'networkState' || client.bufferedAmount < 512 * 1024)) client.send(encoded);
@@ -308,20 +314,52 @@ export class RemoteSessionGateway implements OnModuleDestroy {
         const location = issue?.path.length ? ` tại ${issue.path.join('.')}` : '';
         throw new Error(`Lệnh ${command} không hợp lệ${location}: ${issue?.message ?? 'payload không đúng định dạng'}`);
       }
-      // Replace consecutive queued pointer moves, but never reorder them
-      // across down/up, wheel, keys, navigation or a tab switch.
+      // Replace consecutive queued pointer moves or wheel scrolls, without
+      // reordering them across down/up, keys, navigation or a tab switch.
       const moving = parsed.data.type === 'mouse' && parsed.data.action === 'move';
       if (moving && registered.pendingMove && registered.pendingMove.targetTabId === payload.targetTabId) {
         registered.pendingMove.raw = raw;
         return;
       }
+      if (parsed.data.type === 'wheel' && registered.pendingWheel && registered.pendingWheel.targetTabId === payload.targetTabId) {
+        registered.pendingWheel.x = parsed.data.x;
+        registered.pendingWheel.y = parsed.data.y;
+        registered.pendingWheel.deltaX = clampWheelDelta(registered.pendingWheel.deltaX + parsed.data.deltaX);
+        registered.pendingWheel.deltaY = clampWheelDelta(registered.pendingWheel.deltaY + parsed.data.deltaY);
+        return;
+      }
       const pendingMove = moving ? { raw, targetTabId: payload.targetTabId as string | undefined } : undefined;
+      const pendingWheel = parsed.data.type === 'wheel'
+        ? {
+            x: parsed.data.x,
+            y: parsed.data.y,
+            deltaX: clampWheelDelta(parsed.data.deltaX),
+            deltaY: clampWheelDelta(parsed.data.deltaY),
+            targetTabId: payload.targetTabId as string | undefined,
+          }
+        : undefined;
       registered.pendingMove = pendingMove;
+      registered.pendingWheel = pendingWheel;
       await registered.browser.run(async () => {
         if (pendingMove) {
           if (registered.pendingMove === pendingMove) registered.pendingMove = undefined;
           if (pendingMove.targetTabId && pendingMove.targetTabId !== registered.browser.activeId) return;
           await this.queueCommand(registered.browser.cdp, pendingMove.raw);
+          return;
+        }
+        if (pendingWheel) {
+          if (registered.pendingWheel === pendingWheel) registered.pendingWheel = undefined;
+          if (pendingWheel.targetTabId && pendingWheel.targetTabId !== registered.browser.activeId) return;
+          await this.queueCommand(
+            registered.browser.cdp,
+            JSON.stringify({
+              type: 'wheel',
+              x: pendingWheel.x,
+              y: pendingWheel.y,
+              deltaX: pendingWheel.deltaX,
+              deltaY: pendingWheel.deltaY,
+            }),
+          );
           return;
         }
         // A click queued for the previous tab must never reach the new tab.
@@ -465,6 +503,10 @@ export class RemoteSessionGateway implements OnModuleDestroy {
 
 function relayChannel(sessionId: string, direction: 'input' | 'output'): string {
   return `socio:remote:${sessionId}:${direction}`;
+}
+
+function clampWheelDelta(value: number): number {
+  return Math.max(-4000, Math.min(4000, value));
 }
 
 function mouseButtonMask(button: 'left' | 'middle' | 'right'): number {

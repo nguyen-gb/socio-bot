@@ -241,6 +241,89 @@ test('RemoteBrowser preserves the configured viewport and reads layout metrics v
   }
 });
 
+test('consecutive queued wheel events collapse and clamp without crossing a mouse-down or tab boundary', async () => {
+  const gateway = new RemoteSessionGateway(relayConfig(39129) as never);
+  const events: any[] = [];
+  let unblock!: () => void;
+  let tail = new Promise<void>(resolve => { unblock = resolve; });
+  const registered = {
+    clients: new Set(),
+    browser: {
+      activeId: 'tab',
+      cdp: { send: async (_: string, params: unknown) => { events.push(params); } },
+      command: async () => false,
+      run: (work: () => Promise<void>) => { tail = tail.then(work); return tail; },
+    },
+  };
+  const sendWheel = (x: number, deltaY: number, targetTabId = 'tab') =>
+    (gateway as any).dispatchSession(registered, JSON.stringify({ type: 'wheel', x, y: 0.5, deltaX: 0, deltaY, targetTabId }));
+  const sendDown = (x: number, targetTabId = 'tab') =>
+    (gateway as any).dispatchSession(registered, JSON.stringify({ type: 'mouse', action: 'down', x, y: 0.5, targetTabId }));
+  const jobs = [
+    sendDown(0),
+    sendWheel(0.1, 250),
+    sendWheel(0.2, 300),
+    sendWheel(0.3, 3900),
+    sendDown(0.4),
+    sendWheel(0.5, -150),
+    sendWheel(0.6, -200, 'stale-tab'),
+  ];
+  unblock();
+  await Promise.all(jobs);
+  assert.deepEqual(events.map(event => [event.type, event.x, event.deltaY ?? null]), [
+    ['mousePressed', 0, null],
+    ['mouseWheel', 384, 4000],
+    ['mousePressed', 512, null],
+    ['mouseWheel', 640, -150],
+  ]);
+});
+
+test('RemoteBrowser starts throttled screencast and waits for async frame delivery before sending ack', async () => {
+  const handlers = new Map<string, (event: never) => void>();
+  let screencastParams: Record<string, unknown> | undefined;
+  let ackCount = 0;
+  let finishDelivery!: () => void;
+  const cdp = {
+    on(event: string, handler: (event: never) => void) { handlers.set(event, handler); },
+    async send(method: string, params?: Record<string, unknown>) {
+      if (method === 'Page.startScreencast') screencastParams = params;
+      if (method === 'Page.screencastFrameAck') ackCount += 1;
+      if (method === 'Page.getLayoutMetrics') return { cssLayoutViewport: { clientWidth: 1280, clientHeight: 720 } };
+      if (method === 'Page.getNavigationHistory') return { currentIndex: 0, entries: [] };
+      return {};
+    },
+    async detach() {},
+  };
+  const page = {
+    context: () => ({ newCDPSession: async () => cdp, pages: () => [page], on: () => {}, off: () => {} }),
+    on: () => {},
+    off: () => {},
+    url: () => 'https://example.test/',
+    title: async () => 'Example',
+    isClosed: () => false,
+    viewportSize: () => ({ width: 1280, height: 720 }),
+    bringToFront: async () => {},
+  };
+  const browser = new RemoteBrowser(
+    page as never,
+    (msg) => msg.type === 'frame' ? new Promise<void>(resolve => { finishDelivery = resolve; }) : undefined,
+    async () => {},
+  );
+  await browser.start(page as never);
+  try {
+    assert.equal(screencastParams?.quality, 60);
+    assert.equal(screencastParams?.everyNthFrame, 2);
+    handlers.get('Page.screencastFrame')?.({ sessionId: 7, data: 'abc' } as never);
+    await new Promise(resolve => setTimeout(resolve, 75));
+    assert.equal(ackCount, 0);
+    finishDelivery();
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(ackCount, 1);
+  } finally {
+    await browser.dispose();
+  }
+});
+
 function relayConfig(port: number) {
   return {
     get(key: string) {

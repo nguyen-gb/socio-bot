@@ -7,9 +7,11 @@ export interface RemoteFrameHandle {
   clear(): void;
 }
 
-/** Frame updates stay inside this component, not the full session UI. */
+/** Frame updates mutate the image element directly instead of triggering React renders. */
 export const RemoteFrame = memo(forwardRef<RemoteFrameHandle, { onReady: () => void }>(function RemoteFrame({ onReady }, ref) {
-  const [source, setSource] = useState<string>();
+  const imageRef = useRef<HTMLImageElement>(null);
+  const [visible, setVisible] = useState(false);
+  const visibleRef = useRef(false);
   const pending = useRef<string | undefined>(undefined);
   const animation = useRef(0);
   const ready = useRef(false);
@@ -20,9 +22,15 @@ export const RemoteFrame = memo(forwardRef<RemoteFrameHandle, { onReady: () => v
       // tabs keep one pending frame instead of scheduling React for each one.
       if (!animation.current) animation.current = requestAnimationFrame(() => {
         animation.current = 0;
-        const data = pending.current;
+        const nextData = pending.current;
         pending.current = undefined;
-        if (data !== undefined) setSource(`data:image/jpeg;base64,${data}`);
+        if (nextData !== undefined && imageRef.current) {
+          imageRef.current.src = `data:image/jpeg;base64,${nextData}`;
+          if (!visibleRef.current) {
+            visibleRef.current = true;
+            setVisible(true);
+          }
+        }
       });
     },
     clear() {
@@ -30,11 +38,13 @@ export const RemoteFrame = memo(forwardRef<RemoteFrameHandle, { onReady: () => v
       animation.current = 0;
       pending.current = undefined;
       ready.current = false;
-      setSource(undefined);
+      visibleRef.current = false;
+      setVisible(false);
+      imageRef.current?.removeAttribute('src');
     },
   }), []);
   useEffect(() => () => cancelAnimationFrame(animation.current), []);
-  return <img src={source} style={source ? undefined : { display: 'none' }}
+  return <img ref={imageRef} style={visible ? undefined : { display: 'none' }}
     alt="Khung hình browser trực tiếp" draggable={false}
     onLoad={() => { if (!ready.current) { ready.current = true; onReady(); } }} />;
 }));

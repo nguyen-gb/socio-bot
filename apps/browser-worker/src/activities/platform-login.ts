@@ -204,10 +204,21 @@ export async function isPlatformChallenged(
         const style = window.getComputedStyle(element);
         return style.display !== 'none' && style.visibility !== 'hidden' && element.getClientRects().length > 0;
       };
-      const foregroundText = [...document.querySelectorAll('h1,h2,[role="alert"],[role="dialog"]')]
-        .filter(visible).slice(0, 8).map(element => (element as HTMLElement).innerText || '').join(' ').slice(0, 1200);
+      const collectVisible = <T extends Element>(nodes: NodeListOf<T>, limit: number): T[] => {
+        const matched: T[] = [];
+        for (const element of nodes) {
+          if (!visible(element)) continue;
+          matched.push(element);
+          if (matched.length >= limit) break;
+        }
+        return matched;
+      };
+      const foregroundText = collectVisible(document.querySelectorAll('h1,h2,[role="alert"],[role="dialog"]'), 8)
+        .map(element => (element as HTMLElement).innerText || '')
+        .join(' ')
+        .slice(0, 1200);
       const visibleChallengeText = platformName === 'TIKTOK'
-        ? [...document.querySelectorAll<HTMLElement>([
+        ? collectVisible(document.querySelectorAll<HTMLElement>([
           '[data-e2e*="captcha" i]',
           '[data-e2e*="verify" i]:not([data-e2e*="badge" i])',
           '[class*="captcha" i]',
@@ -216,15 +227,17 @@ export async function isPlatformChallenged(
           '[id*="captcha" i]',
           '[id*="verify" i]:not([id*="badge" i])',
           '[id*="bdturing" i]',
-        ].join(','))]
-          .filter(visible)
-          .slice(0, 8)
+        ].join(',')), 8)
           .map(element => `${element.innerText || ''} ${element.getAttribute('aria-label') || ''}`)
           .join(' ')
           .trim()
           .slice(0, 1200)
         : '';
-      return { title: document.title, foregroundText, visibleChallengeText, bodyText: document.body?.innerText?.trim().slice(0, 401) ?? '' };
+      const rawTextLength = document.body?.textContent?.length ?? 0;
+      const bodyText = rawTextLength <= 8_000
+        ? (document.body?.innerText?.trim().slice(0, 401) ?? '')
+        : '';
+      return { title: document.title, foregroundText, visibleChallengeText, bodyText };
     }, platform);
     return classifyChallengePage({ url, ...snapshot }) !== null;
   } catch {

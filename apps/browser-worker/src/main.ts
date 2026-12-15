@@ -35,6 +35,7 @@ async function bootstrap(): Promise<void> {
     namespace: config.get('temporalNamespace', { infer: true }),
     taskQueue: config.get('temporalTaskQueue', { infer: true }),
     maxConcurrentActivityTaskExecutions: config.get('browserSlots', { infer: true }),
+    maxCachedWorkflows: 32,
     workflowsPath: require.resolve('@socio/temporal-workflows'),
     activities: {
       materializeScheduledTask:
