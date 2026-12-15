@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Context } from '@temporalio/activity';
-import { BrowserTaskActivities } from './browser-task.activities';
+import { BrowserTaskActivities, extractFailureTargetLabel, normalizeFailureErrorKey } from './browser-task.activities';
 
 const id = '00000000-0000-4000-8000-000000000001';
 
@@ -606,4 +606,85 @@ test('multi-group post persistence updates lastPostAt for all posted groups even
   assert.deepEqual(updates[0].where.groupUrl, {
     in: ['https://www.facebook.com/groups/1/', 'https://www.facebook.com/groups/2/'],
   });
+});
+
+test('failure screenshots deduplicate repeated errors within a campaign while capturing unique ones', async () => {
+  const storedArtifacts: any[] = [];
+  let captureCalls = 0;
+  const service = new BrowserTaskActivities(
+    {
+      artifact: {
+        findMany: async () => storedArtifacts,
+      },
+    } as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    {
+      captureFailure: async (taskId: string, _runId: string, _page: unknown, options: any) => {
+        captureCalls += 1;
+        assert.equal(options?.format, 'jpeg');
+        assert.equal(options?.fullPage, false);
+        const createdAt = new Date('2026-12-15T10:00:00.000Z');
+        const id = `00000000-0000-4000-8000-${String(captureCalls).padStart(12, '0')}`;
+        return { id, storageUri: `artifacts/tasks/${taskId}/failure.jpg`, createdAt };
+      },
+    } as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    {} as never,
+  );
+
+  const resolver = (service as any).resolveOrCaptureFailureScreenshot.bind(service);
+  const firstMeta = await resolver({
+    taskId: 'task-1',
+    taskRunId: 'run-1',
+    campaignId: 'camp-1',
+    reason: 'Có hộp thoại cần thao tác thủ công; chưa xác nhận tham gia.',
+    page: {},
+  });
+  assert.equal(firstMeta?.shared, false);
+  assert.equal(firstMeta?.artifactId, '00000000-0000-4000-8000-000000000001');
+  assert.equal(captureCalls, 1);
+
+  storedArtifacts.push({
+    id: firstMeta.artifactId,
+    taskId: 'task-1',
+    createdAt: new Date(firstMeta.capturedAt),
+    task: { payload: { groupUrl: 'https://www.facebook.com/groups/2005588846122641/' } },
+    taskRun: { result: { failureScreenshot: firstMeta } },
+  });
+
+  // Same normalized error on task-2 reuses task-1's screenshot without capturing a second image.
+  const secondMeta = await resolver({
+    taskId: 'task-2',
+    taskRunId: 'run-2',
+    campaignId: 'camp-1',
+    reason: '  Có hộp thoại cần thao tác thủ công; chưa xác nhận tham gia. ',
+    page: {},
+  });
+  assert.equal(secondMeta?.shared, true);
+  assert.equal(secondMeta?.artifactId, firstMeta.artifactId);
+  assert.equal(secondMeta?.sourceTaskId, 'task-1');
+  assert.equal(secondMeta?.sourceTarget, 'https://www.facebook.com/groups/2005588846122641/');
+  assert.equal(captureCalls, 1);
+
+  // Different error captures a separate screenshot.
+  const thirdMeta = await resolver({
+    taskId: 'task-3',
+    taskRunId: 'run-3',
+    campaignId: 'camp-1',
+    reason: 'Nhóm yêu cầu trả lời câu hỏi hoặc xác nhận quy tắc.',
+    page: {},
+  });
+  assert.equal(thirdMeta?.shared, false);
+  assert.equal(thirdMeta?.artifactId, '00000000-0000-4000-8000-000000000002');
+  assert.equal(captureCalls, 2);
+
+  assert.equal(
+    normalizeFailureErrorKey('Failed at https://www.facebook.com/groups/123/?ref=share'),
+    normalizeFailureErrorKey('failed at https://www.facebook.com/groups/999/'),
+  );
+  assert.equal(extractFailureTargetLabel({ groupName: 'Tarot Online', groupUrl: 'https://www.facebook.com/groups/1/' }), 'Tarot Online');
 });

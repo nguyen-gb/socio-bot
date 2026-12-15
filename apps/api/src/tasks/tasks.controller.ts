@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, Header, Param, ParseUUIDPipe, Post, Query, StreamableFile } from '@nestjs/common';
 import {
   createTaskSchema,
   createTaskBatchSchema,
@@ -21,6 +21,17 @@ export class TasksController {
   @Get()
   list(@OrganizationId() organizationId: string, @Query('take') take?: string) {
     return this.tasks.list(organizationId, take ? Number(take) : undefined);
+  }
+
+  @Get('artifacts/:id/content')
+  @Header('Cache-Control', 'private, max-age=300')
+  @Header('X-Content-Type-Options', 'nosniff')
+  async artifactImage(
+    @OrganizationId() organizationId: string,
+    @Param('id', new ParseUUIDPipe()) id: string,
+  ) {
+    const image = await this.tasks.artifactImage(organizationId, id);
+    return new StreamableFile(image.bytes, { type: image.contentType, disposition: 'inline' });
   }
 
   @Get(':id')

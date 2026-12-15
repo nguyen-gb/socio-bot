@@ -9,6 +9,15 @@ export interface MultiGroupPostOutcomeLike {
   reason?: string;
 }
 
+export interface FailureScreenshotMeta {
+  artifactId: string;
+  shared?: boolean;
+  errorKey?: string;
+  sourceTaskId?: string;
+  sourceTarget?: string;
+  capturedAt?: string;
+}
+
 export interface CampaignJobResultLike {
   sideEffectStarted?: boolean;
   publicationStatus?: string;
@@ -30,7 +39,12 @@ export interface CampaignJobResultLike {
   profileUrl?: string;
   displayName?: string;
   groupCount?: number;
+  expectedGroupCount?: number;
   complete?: boolean;
+  syncSource?: string;
+  accountChallenged?: boolean;
+  loginRequired?: boolean;
+  failureScreenshot?: FailureScreenshotMeta;
   groupsRequested?: number;
   groupsPosted?: number;
   crossPostedCount?: number;
@@ -78,6 +92,8 @@ export function getLatestJobOutcome<TResult extends CampaignJobResultLike>(
       ?? latestResult?.commentStatus
       ?? latestResult?.replyStatus
       ?? 'SUCCEEDED';
+  } else if (isPartialSyncResult(job.status, latestResult)) {
+    displayTag = 'PARTIAL_SYNC';
   }
 
   return {
@@ -85,6 +101,92 @@ export function getLatestJobOutcome<TResult extends CampaignJobResultLike>(
     displayTag,
     result: latestResult,
     error: job.status === 'SUCCEEDED' ? undefined : job.lastError,
+  };
+}
+
+function isPartialSyncResult(status: string, result?: CampaignJobResultLike): boolean {
+  if (status !== 'REQUIRES_ACTION' || !result) return false;
+  const isSyncResult = result.syncSource === 'JOINED_GROUPS_PAGE' || typeof result.groupCount === 'number';
+  return isSyncResult
+    && result.complete === false
+    && typeof result.groupCount === 'number'
+    && result.groupCount > 0
+    && result.accountChallenged !== true
+    && result.loginRequired !== true;
+}
+
+export function isPartialSyncJob(
+  job: Pick<CampaignJobLike, 'status' | 'attemptCount' | 'lastError' | 'runs'>,
+): boolean {
+  if (PENDING_FRESH_ATTEMPT_STATUSES.has(job.status) && (job.attemptCount ?? 0) === 0) return false;
+  return isPartialSyncResult(job.status, job.runs[0]?.result);
+}
+
+export function isMultiGroupPostResult(result?: CampaignJobResultLike): boolean {
+  if (!result || result.syncSource === 'JOINED_GROUPS_PAGE' || typeof result.groupCount === 'number') {
+    return false;
+  }
+  return typeof result.groupsRequested === 'number'
+    || typeof result.groupsPosted === 'number'
+    || Boolean(result.groups?.some(item => typeof item.publicationStatus === 'string'));
+}
+
+export function formatSyncCountLabel(result?: Pick<CampaignJobResultLike, 'groupCount' | 'expectedGroupCount'>): string | undefined {
+  if (typeof result?.groupCount !== 'number') return undefined;
+  if (typeof result.expectedGroupCount === 'number' && result.expectedGroupCount > 0) {
+    return `${result.groupCount}/${result.expectedGroupCount}`;
+  }
+  return `${result.groupCount}`;
+}
+
+export interface CampaignTaskSummary {
+  total: number;
+  succeededCount: number;
+  partialSyncCount: number;
+  hardIssueCount: number;
+  activeCount: number;
+  syncedGroups: number;
+  expectedGroups: number | undefined;
+}
+
+export function summarizeCampaignTasks(
+  tasks: ReadonlyArray<Pick<CampaignJobLike, 'status' | 'attemptCount' | 'lastError' | 'runs'>>,
+): CampaignTaskSummary {
+  let succeededCount = 0;
+  let partialSyncCount = 0;
+  let hardIssueCount = 0;
+  let activeCount = 0;
+  let syncedGroups = 0;
+  let expectedGroupsSum = 0;
+  let hasExpectedGroups = false;
+
+  for (const job of tasks) {
+    if (job.status === 'SUCCEEDED') succeededCount += 1;
+    else if (isPartialSyncJob(job)) partialSyncCount += 1;
+    else if (matchesDetailStatusFilter(job.status, 'ISSUES')) hardIssueCount += 1;
+
+    if (matchesDetailStatusFilter(job.status, 'ACTIVE')) activeCount += 1;
+
+    const result = getLatestJobOutcome(job).result;
+    if (typeof result?.groupCount === 'number') {
+      syncedGroups += result.groupCount;
+      if (typeof result.expectedGroupCount === 'number' && result.expectedGroupCount > 0) {
+        hasExpectedGroups = true;
+        expectedGroupsSum += result.expectedGroupCount;
+      } else {
+        expectedGroupsSum += result.groupCount;
+      }
+    }
+  }
+
+  return {
+    total: tasks.length,
+    succeededCount,
+    partialSyncCount,
+    hardIssueCount,
+    activeCount,
+    syncedGroups,
+    expectedGroups: hasExpectedGroups ? expectedGroupsSum : undefined,
   };
 }
 
@@ -134,6 +236,22 @@ function facebookGroupSegment(rawUrl?: string | null): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+export function extractFailureScreenshot(result: unknown): FailureScreenshotMeta | undefined {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return undefined;
+  const raw = (result as { failureScreenshot?: unknown }).failureScreenshot;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const record = raw as Record<string, unknown>;
+  if (typeof record.artifactId !== 'string' || !record.artifactId.trim()) return undefined;
+  return {
+    artifactId: record.artifactId,
+    ...(typeof record.shared === 'boolean' ? { shared: record.shared } : {}),
+    ...(typeof record.errorKey === 'string' ? { errorKey: record.errorKey } : {}),
+    ...(typeof record.sourceTaskId === 'string' ? { sourceTaskId: record.sourceTaskId } : {}),
+    ...(typeof record.sourceTarget === 'string' ? { sourceTarget: record.sourceTarget } : {}),
+    ...(typeof record.capturedAt === 'string' ? { capturedAt: record.capturedAt } : {}),
+  };
 }
 
 export function getGroupPostLink(item: {

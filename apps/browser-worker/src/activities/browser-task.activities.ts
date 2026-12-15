@@ -302,6 +302,7 @@ export class BrowserTaskActivities {
       }
     }, 10_000);
     let sideEffectStarted = false;
+    let failureScreenshot: FailureScreenshotMeta | undefined;
     let authenticated = false;
     let runtimeProfileId = profile.id;
     let browserCloseWaitCompleted = false;
@@ -688,20 +689,33 @@ export class BrowserTaskActivities {
               }
               if (!actionResult.ok) {
                 retainTrace = true;
-                if (captureTestScreenshots) {
-                  await this.artifacts
-                    .captureFailure(task.id, run.id, session.page)
-                    .catch(() => undefined);
-                }
+                const failureReason = typeof actionResult.data?.reason === 'string'
+                  ? actionResult.data.reason
+                  : action.action === 'SYNC_FACEBOOK_GROUPS' && actionResult.data?.complete === false
+                    ? 'Đồng bộ chưa đọc hết danh sách nhóm'
+                    : undefined;
+                failureScreenshot = await this.resolveOrCaptureFailureScreenshot({
+                  taskId: task.id,
+                  taskRunId: run.id,
+                  campaignId: current.campaignId,
+                  batchId: current.batchId,
+                  reason: failureReason,
+                  page: session.page,
+                  fullPage: captureTestScreenshots,
+                });
               }
               return actionResult;
             } catch (error) {
               retainTrace = true;
-              if (captureTestScreenshots) {
-                await this.artifacts
-                  .captureFailure(task.id, run.id, session.page)
-                  .catch(() => undefined);
-              }
+              failureScreenshot = await this.resolveOrCaptureFailureScreenshot({
+                taskId: task.id,
+                taskRunId: run.id,
+                campaignId: current.campaignId,
+                batchId: current.batchId,
+                reason: error instanceof Error ? error.message : String(error),
+                page: session.page,
+                fullPage: captureTestScreenshots,
+              });
               throw error;
             } finally {
               if (captureTestScreenshots) {
@@ -822,7 +836,14 @@ export class BrowserTaskActivities {
           data: {
             status: cancellationRequested ? 'CANCELLED' : result.ok ? 'SUCCEEDED' : 'FAILED',
             errorCode: result.data?.accountChallenged === true && task.platform === 'TIKTOK' ? 'TIKTOK_VERIFICATION_REQUIRED' : undefined,
-            result: { ...(result.data ?? {}), ...(persistedReport ? { report: persistedReport } : {}), sideEffectStarted, ...(cancellationRequested ? { cancellationRequested: true } : {}), ...(pauseRequested ? { pauseRequested: true } : {}) } as Prisma.InputJsonValue,
+            result: {
+              ...(result.data ?? {}),
+              ...(persistedReport ? { report: persistedReport } : {}),
+              ...(failureScreenshot ? { failureScreenshot } : {}),
+              sideEffectStarted,
+              ...(cancellationRequested ? { cancellationRequested: true } : {}),
+              ...(pauseRequested ? { pauseRequested: true } : {}),
+            } as Prisma.InputJsonValue,
             finishedAt: new Date(),
           },
         }),
@@ -893,6 +914,7 @@ export class BrowserTaskActivities {
               sideEffectStarted,
               ...(actionProgressEntries.some(entry => entry.status === 'IN_PROGRESS') ? { checkpointUncertain: true } : {}),
               ...(persistedFailureReport ? { report: persistedFailureReport } : {}),
+              ...(failureScreenshot ? { failureScreenshot } : {}),
               ...(cancellationRequested ? { cancellationRequested: true } : {}),
               ...(pauseRequested ? { pauseRequested: true } : {}),
             } as Prisma.InputJsonValue,
@@ -1270,10 +1292,120 @@ export class BrowserTaskActivities {
     });
   }
 
+  private async resolveOrCaptureFailureScreenshot(input: {
+    taskId: string;
+    taskRunId: string;
+    campaignId?: string | null;
+    batchId?: string | null;
+    reason?: string | null;
+    page: ManagedBrowserSession['page'];
+    fullPage?: boolean;
+  }): Promise<FailureScreenshotMeta | undefined> {
+    const errorKey = normalizeFailureErrorKey(input.reason);
+    const artifactDelegate = (this.prisma as PrismaService & {
+      artifact?: { findMany?: (args: unknown) => Promise<Array<{ id: string; taskId: string; createdAt: Date; task?: { payload?: unknown } | null; taskRun?: { result?: unknown } | null }>> };
+    }).artifact;
+
+    if ((input.campaignId || input.batchId) && typeof artifactDelegate?.findMany === 'function') {
+      try {
+        const existing = await artifactDelegate.findMany({
+          where: {
+            type: 'FAILURE_SCREENSHOT',
+            task: input.campaignId ? { campaignId: input.campaignId } : { batchId: input.batchId! },
+          },
+          orderBy: { createdAt: 'asc' },
+          take: 50,
+          select: {
+            id: true,
+            taskId: true,
+            createdAt: true,
+            task: { select: { payload: true } },
+            taskRun: { select: { result: true } },
+          },
+        });
+        for (const item of existing) {
+          const runResult = item.taskRun?.result;
+          if (!runResult || typeof runResult !== 'object' || Array.isArray(runResult)) continue;
+          const meta = (runResult as { failureScreenshot?: unknown }).failureScreenshot;
+          if (!meta || typeof meta !== 'object' || Array.isArray(meta)) continue;
+          const metaRecord = meta as Record<string, unknown>;
+          if (metaRecord.shared !== true && metaRecord.errorKey === errorKey) {
+            return {
+              artifactId: item.id,
+              shared: true,
+              errorKey,
+              sourceTaskId: item.taskId,
+              ...(extractFailureTargetLabel(item.task?.payload) ? { sourceTarget: extractFailureTargetLabel(item.task?.payload) } : {}),
+              capturedAt: (item.createdAt instanceof Date ? item.createdAt : new Date()).toISOString(),
+            };
+          }
+        }
+      } catch {
+        // Fall through to direct capture if deduplication lookup fails.
+      }
+    }
+
+    const captureFailure = (this.artifacts as {
+      captureFailure?: (
+        taskId: string,
+        taskRunId: string,
+        page: ManagedBrowserSession['page'],
+        options?: { fullPage?: boolean; format?: 'png' | 'jpeg'; quality?: number },
+      ) => Promise<{ id: string; storageUri: string; createdAt: Date } | void>;
+    } | undefined)?.captureFailure;
+    if (typeof captureFailure !== 'function') return undefined;
+
+    const captured = await captureFailure.call(
+      this.artifacts,
+      input.taskId,
+      input.taskRunId,
+      input.page,
+      input.fullPage ? { fullPage: true, format: 'png' } : { fullPage: false, format: 'jpeg', quality: 70 },
+    ).catch(() => undefined);
+    if (!captured || typeof captured !== 'object' || typeof captured.id !== 'string') return undefined;
+    return {
+      artifactId: captured.id,
+      shared: false,
+      errorKey,
+      capturedAt: (captured.createdAt instanceof Date ? captured.createdAt : new Date()).toISOString(),
+    };
+  }
+
   private normalizeMessageScopeUrl(value: string): string {
     try { return normalizeFacebookGroupUrl(value); }
     catch { return normalizeFacebookPostUrl(value); }
   }
+}
+
+export type FailureScreenshotMeta = {
+  artifactId: string;
+  shared: boolean;
+  errorKey: string;
+  sourceTaskId?: string;
+  sourceTarget?: string;
+  capturedAt: string;
+};
+
+export function normalizeFailureErrorKey(reason?: string | null): string {
+  const normalized = (reason ?? '')
+    .replace(/https?:\/\/\S+/gi, '<url>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLocaleLowerCase()
+    .slice(0, 240);
+  return normalized || 'unknown_error';
+}
+
+export function extractFailureTargetLabel(payload: unknown): string | undefined {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return undefined;
+  const record = payload as Record<string, unknown>;
+  for (const field of ['groupName', 'groupUrl', 'postUrl', 'profileUrl', 'username', 'query']) {
+    if (typeof record[field] === 'string' && record[field].trim()) return record[field].trim();
+  }
+  if (Array.isArray(record.videoUrls) && typeof record.videoUrls[0] === 'string' && record.videoUrls[0].trim()) {
+    return record.videoUrls[0].trim();
+  }
+  return undefined;
 }
 
 function normalizeTikTokActionTarget(action: string, value: string): string {

@@ -1,10 +1,15 @@
 import { randomUUID } from 'node:crypto';
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
-import { maximumIntervalSeconds, requiresExternalApproval, type CreateTaskBatchInput, type CreateTaskInput } from '@socio/contracts';
+import { BadRequestException, ConflictException, Inject, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { imageContentType, maximumIntervalSeconds, requiresExternalApproval, type CreateTaskBatchInput, type CreateTaskInput } from '@socio/contracts';
+import type { ObjectStorage } from '@socio/object-storage';
 import { Prisma, type Task, type TaskStatus } from '@socio/database';
 import { PrismaService } from '../database/prisma.service';
 import { TemporalClientService } from '../temporal/temporal-client.service';
 import { validateFacebookImages } from '../media/facebook-images';
+import { OBJECT_STORAGE } from '../storage/object-storage.module';
+
+const SCREENSHOT_ARTIFACT_TYPES = ['FAILURE_SCREENSHOT', 'BEFORE_SCREENSHOT', 'AFTER_SCREENSHOT', 'STEP_SCREENSHOT'];
+const ALLOWED_SCREENSHOT_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
 // Browser deadline (15m) + Temporal/teardown grace (17m activity budget).
 const STALE_BROWSER_RUN_MS = 18 * 60_000;
@@ -28,6 +33,7 @@ export class TasksService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly temporal: TemporalClientService,
+    @Optional() @Inject(OBJECT_STORAGE) private readonly objects?: ObjectStorage,
   ) {}
 
   list(organizationId: string, requestedTake = 100) {
@@ -51,6 +57,24 @@ export class TasksService {
     });
     if (!task) throw new NotFoundException('Task not found');
     return task;
+  }
+
+  async artifactImage(organizationId: string, artifactId: string): Promise<{ bytes: Uint8Array; contentType: string }> {
+    const artifact = await this.prisma.artifact.findFirst({
+      where: {
+        id: artifactId,
+        type: { in: SCREENSHOT_ARTIFACT_TYPES },
+        task: { organizationId },
+      },
+      select: { id: true, storageUri: true, contentType: true },
+    });
+    if (!artifact || !this.objects) throw new NotFoundException('Screenshot not found');
+    const bytes = await this.objects.getBytes(artifact.storageUri);
+    const detected = imageContentType(bytes);
+    if (!detected || !ALLOWED_SCREENSHOT_TYPES.has(detected)) {
+      throw new BadRequestException('Invalid screenshot image');
+    }
+    return { bytes, contentType: detected };
   }
 
   async create(

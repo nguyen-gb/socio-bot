@@ -13,7 +13,7 @@ after(() => rm(output, { recursive: true, force: true }));
 execFileSync(process.execPath, [join(dirname(require.resolve('typescript')), 'tsc.js'),
   fileURLToPath(new URL('../lib/facebook-campaign-detail.ts', import.meta.url)), '--outDir', output,
   '--module', 'commonjs', '--target', 'es2022', '--skipLibCheck'], { stdio: 'pipe', cwd: output });
-const { collectCampaignPhoneNumbers, getGroupPostLink, getLatestJobOutcome, getTaskGroupUrls, matchesDetailStatusFilter } = require(join(output, 'facebook-campaign-detail.js'));
+const { collectCampaignPhoneNumbers, extractFailureScreenshot, formatSyncCountLabel, getGroupPostLink, getLatestJobOutcome, getTaskGroupUrls, isMultiGroupPostResult, isPartialSyncJob, matchesDetailStatusFilter, summarizeCampaignTasks } = require(join(output, 'facebook-campaign-detail.js'));
 
 test('retried/requeued task hides stale previous run result and error', () => {
   const outcome = getLatestJobOutcome({
@@ -143,4 +143,95 @@ test('getGroupPostLink only shows Xem bài when postUrl belongs to the item grou
     postUrl: null,
     crossPosted: true,
   }), undefined);
+});
+
+test('SYNC partial result is never misclassified as a multi-group post and displays gentle PARTIAL_SYNC summary', () => {
+  const partialSyncJob = {
+    status: 'REQUIRES_ACTION',
+    attemptCount: 1,
+    lastError: 'Đã quét 195/201 nhóm nhưng danh sách không tải thêm; đã dừng để tránh lặp vô hạn. Hãy đồng bộ lại.',
+    runs: [{
+      result: {
+        syncSource: 'JOINED_GROUPS_PAGE',
+        complete: false,
+        groupCount: 195,
+        expectedGroupCount: 201,
+        groups: Array.from({ length: 195 }, (_, index) => ({
+          groupUrl: `https://www.facebook.com/groups/${index + 1}/`,
+          groupName: `Group ${index + 1}`,
+        })),
+      },
+    }],
+  };
+
+  assert.equal(isMultiGroupPostResult(partialSyncJob.runs[0].result), false);
+  assert.equal(isPartialSyncJob(partialSyncJob), true);
+  assert.equal(formatSyncCountLabel(partialSyncJob.runs[0].result), '195/201');
+  assert.equal(getLatestJobOutcome(partialSyncJob).displayTag, 'PARTIAL_SYNC');
+
+  const summary = summarizeCampaignTasks([partialSyncJob]);
+  assert.deepEqual(summary, {
+    total: 1,
+    succeededCount: 0,
+    partialSyncCount: 1,
+    hardIssueCount: 0,
+    activeCount: 0,
+    syncedGroups: 195,
+    expectedGroups: 201,
+  });
+
+  // Zero-group or challenged syncs still require hard manual attention.
+  const emptyPartial = {
+    status: 'REQUIRES_ACTION',
+    attemptCount: 1,
+    runs: [{ result: { syncSource: 'JOINED_GROUPS_PAGE', complete: false, groupCount: 0 } }],
+  };
+  assert.equal(isPartialSyncJob(emptyPartial), false);
+  assert.equal(getLatestJobOutcome(emptyPartial).displayTag, 'REQUIRES_ACTION');
+
+  const challengedSync = {
+    status: 'REQUIRES_ACTION',
+    attemptCount: 1,
+    runs: [{ result: { syncSource: 'JOINED_GROUPS_PAGE', complete: false, groupCount: 20, accountChallenged: true } }],
+  };
+  assert.equal(isPartialSyncJob(challengedSync), false);
+  assert.equal(getLatestJobOutcome(challengedSync).displayTag, 'REQUIRES_ACTION');
+
+  // Multi-group POST result still detects as a post batch.
+  assert.equal(isMultiGroupPostResult({
+    groupsRequested: 3,
+    groupsPosted: 3,
+    groups: [{ groupUrl: 'https://www.facebook.com/groups/1/', publicationStatus: 'PUBLISHED' }],
+  }), true);
+});
+
+test('extractFailureScreenshot preserves direct and shared metadata and resets on retry', () => {
+  assert.deepEqual(extractFailureScreenshot({
+    failureScreenshot: {
+      artifactId: 'art-1',
+      shared: true,
+      errorKey: 'modal blocked',
+      sourceTaskId: 'task-1',
+      sourceTarget: 'https://www.facebook.com/groups/2005588846122641/',
+      capturedAt: '2026-12-15T10:00:00.000Z',
+    },
+  }), {
+    artifactId: 'art-1',
+    shared: true,
+    errorKey: 'modal blocked',
+    sourceTaskId: 'task-1',
+    sourceTarget: 'https://www.facebook.com/groups/2005588846122641/',
+    capturedAt: '2026-12-15T10:00:00.000Z',
+  });
+
+  assert.equal(extractFailureScreenshot({ failureScreenshot: {} }), undefined);
+  assert.equal(extractFailureScreenshot(null), undefined);
+
+  const requeued = getLatestJobOutcome({
+    status: 'SCHEDULED',
+    attemptCount: 0,
+    lastError: 'Old error',
+    runs: [{ result: { failureScreenshot: { artifactId: 'art-1', shared: false } } }],
+  });
+  assert.equal(requeued.result, undefined);
 });

@@ -32,9 +32,11 @@ export function StatusTag({ value, labels = STATUS_LABELS }: { value: string; la
       ? 'red'
       : ['RUNNING', 'STARTING', 'QUEUED', 'SCHEDULED'].includes(value)
         ? 'blue'
-        : ['REQUIRES_ACTION', 'LOGIN_REQUIRED', 'CHALLENGED', 'PENDING', 'PENDING_APPROVAL'].includes(value)
-          ? 'orange'
-          : 'default';
+        : value === 'PARTIAL_SYNC'
+          ? 'cyan'
+          : ['REQUIRES_ACTION', 'LOGIN_REQUIRED', 'CHALLENGED', 'PENDING', 'PENDING_APPROVAL'].includes(value)
+            ? 'orange'
+            : 'default';
 
   return <Tag color={color}>{labels[value] ?? value}</Tag>;
 }

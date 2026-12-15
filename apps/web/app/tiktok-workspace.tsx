@@ -8,6 +8,8 @@ import { Icon } from './ui';
 import { ContextNote as Alert } from './context-note';
 import { useToast, useToastError } from './toast';
 import { CampaignImagePicker } from './facebook-post-images';
+import { FailureScreenshotPreview } from './failure-screenshot-preview';
+import { extractFailureScreenshot } from '../lib/facebook-campaign-detail';
 
 interface Account { id: string; username?: string; platform: string; status: string }
 interface VideoRow { videoUrl: string; videoId?: string; title?: string; username?: string; profileUrl?: string; description?: string; thumbnailUrl?: string; likes?: number; publishedAt?: string; views?: number; comments?: number; statsSource?: 'TIKTOK_VIDEO_STATS' }
@@ -776,7 +778,7 @@ export default function TikTokWorkspace({ accounts, canOperate, canAdmin, onNavi
             <CampaignDetailOverview items={[{ label: 'Loại', value: actionLabel(selectedCampaign.action) }, { label: 'Profile', value: new Set((selectedGroup?.tasks ?? []).map(task => task.account.id)).size }, { label: 'Chờ ngẫu nhiên', value: `${selectedCampaign.payload?.intervalMinSeconds ?? selectedCampaign.payload?.intervalSeconds ?? 10}–${selectedCampaign.payload?.intervalMaxSeconds ?? selectedCampaign.payload?.intervalMinSeconds ?? selectedCampaign.payload?.intervalSeconds ?? 10} giây` }, { label: 'Tác vụ hoàn tất', value: `${selectedGroup?.tasks.filter(task => task.status === 'SUCCEEDED' && !isIncompleteTikTokCampaign(task)).length ?? 0}/${selectedGroup?.tasks.length ?? 0}` }, { label: 'Trạng thái', value: groupedCampaignTag(selectedGroup ?? { id: selectedCampaign.id, representative: selectedCampaign, tasks: [selectedCampaign], status: selectedCampaign.status }) }]} />
             <Table<TaskItem> className="campaign-table" rowKey="id" size="small" pagination={false} scroll={{ x: 760 }} dataSource={selectedGroup?.tasks ?? []} columns={[
               { title: 'Profile', render: (_: unknown, task) => task.account.username ?? task.account.id },
-              { title: 'Kết quả', render: (_: unknown, task) => <Space orientation="vertical" size={2}><span>{campaignResult(task)}</span>{campaignResultReason(task) ? <Typography.Text type="secondary">{campaignResultReason(task)}</Typography.Text> : null}</Space> },
+              { title: 'Kết quả', render: (_: unknown, task) => { const screenshot = !(['DRAFT', 'SCHEDULED', 'QUEUED', 'PAUSED'].includes(task.status) && (task.attemptCount ?? 0) === 0) && task.status !== 'SUCCEEDED' ? extractFailureScreenshot(resultObject(task)) : undefined; return <Space orientation="vertical" size={2}><span>{campaignResult(task)}</span>{campaignResultReason(task) ? <Typography.Text type="secondary">{campaignResultReason(task)}</Typography.Text> : null}{screenshot ? <FailureScreenshotPreview screenshot={screenshot} /> : null}</Space>; } },
               { title: 'Trạng thái', render: (_: unknown, task) => taskTag(task) },
               { title: 'Xử lý', width: 80, render: (_: unknown, task) => ['FAILED', 'REQUIRES_ACTION'].includes(task.status) || isIncompleteTikTokCampaign(task) ? <ActionButton label={retrySafety(task) === 'VERIFY' ? 'Kiểm tra rồi chạy lại' : 'Tiếp tục phần còn lại'} icon="refresh" disabled={!canAdmin} loading={retryingId === task.id} onClick={() => retryTask(task)} /> : null },
             ]} />

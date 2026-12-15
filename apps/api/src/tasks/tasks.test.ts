@@ -341,3 +341,32 @@ test('createBatch rejects idempotencyKey collisions that belong to a different T
       && /Mã tạo campaign đã được dùng cho campaign khác/.test(error.message),
   );
 });
+
+test('artifactImage enforces organization scope and validates image bytes', async () => {
+  const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]);
+  let queriedWhere: any;
+  let storedBytes: Buffer = jpegBytes;
+  const prisma = {
+    artifact: {
+      findFirst: async (args: any) => {
+        queriedWhere = args.where;
+        return args.where.task.organizationId === 'org-1'
+          ? { id: 'art-1', storageUri: 'local://artifacts/tasks/t1/runs/r1/failure.jpg', contentType: 'image/jpeg' }
+          : null;
+      },
+    },
+  };
+  const objects = {
+    getBytes: async () => storedBytes,
+  };
+  const service = new TasksService(prisma as never, {} as never, objects as never);
+  const image = await service.artifactImage('org-1', 'art-1');
+  assert.equal(queriedWhere.task.organizationId, 'org-1');
+  assert.equal(image.contentType, 'image/jpeg');
+  assert.equal(Buffer.from(image.bytes).equals(jpegBytes), true);
+
+  await assert.rejects(service.artifactImage('other-org', 'art-1'), /Screenshot not found/);
+
+  storedBytes = Buffer.from('not-a-valid-image-payload');
+  await assert.rejects(service.artifactImage('org-1', 'art-1'), /Invalid screenshot image/);
+});

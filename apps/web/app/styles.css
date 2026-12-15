@@ -284,6 +284,9 @@ code { padding: 4px 7px; border: 1px solid var(--line); border-radius: 5px; back
 .campaign-image-preview-meta .ant-typography { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .campaign-post-images .ant-image { display: block; overflow: hidden; border-radius: 8px; }
 .campaign-post-images .ant-image-img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.failure-screenshot-card { display: flex; align-items: flex-start; gap: 8px; margin-top: 4px; padding: 6px 8px; border: 1px solid var(--line-subtle); border-radius: 8px; background: var(--surface-soft); max-width: 420px; }
+.failure-screenshot-card .ant-image { flex: 0 0 auto; overflow: hidden; border-radius: 6px; }
+.failure-screenshot-card .ant-image-img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .campaign-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin-bottom: 24px; }
 .campaign-summary > div { display: flex; align-items: center; gap: 14px; min-width: 0; padding: 20px 22px; border: 1px solid var(--line); border-radius: 11px; background: #fff; }
 .campaign-summary .summary-icon { display: grid; place-items: center; flex: 0 0 40px; width: 40px; height: 40px; border-radius: 10px; background: #f0f3eb; color: #74856a; }

@@ -22,31 +22,47 @@ export class TaskArtifactsService {
     taskId: string,
     taskRunId: string,
     page: Page,
-  ): Promise<void> {
+    options: { fullPage?: boolean; format?: 'png' | 'jpeg'; quality?: number } = {},
+  ): Promise<{ id: string; storageUri: string; createdAt: Date }> {
+    const format = options.format ?? 'png';
+    const fullPage = options.fullPage ?? true;
+    const extension = format === 'jpeg' ? 'jpg' : 'png';
+    const contentType = format === 'jpeg' ? 'image/jpeg' : 'image/png';
     const path = resolve(
       this.config.get('artifactRoot', { infer: true }),
-      `failure-${randomUUID()}.png`,
+      `failure-${randomUUID()}.${extension}`,
     );
     try {
       await mkdir(this.config.get('artifactRoot', { infer: true }), {
         recursive: true,
       });
-      await page.screenshot({ path, fullPage: true, timeout: 5_000 });
-      const stored = await this.objects.putFile(
-        `artifacts/tasks/${taskId}/runs/${taskRunId}/failure.png`,
+      await page.screenshot({
         path,
-        'image/png',
+        fullPage,
+        type: format,
+        ...(format === 'jpeg' ? { quality: options.quality ?? 70 } : {}),
+        timeout: 5_000,
+      });
+      const stored = await this.objects.putFile(
+        `artifacts/tasks/${taskId}/runs/${taskRunId}/failure.${extension}`,
+        path,
+        contentType,
       );
-      await this.prisma.artifact.create({
+      const created = await this.prisma.artifact.create({
         data: {
           taskId,
           taskRunId,
           type: 'FAILURE_SCREENSHOT',
           storageUri: stored.uri,
-          contentType: 'image/png',
+          contentType,
           sizeBytes: BigInt(stored.sizeBytes),
         },
       });
+      return {
+        id: created.id,
+        storageUri: created.storageUri,
+        createdAt: created.createdAt instanceof Date ? created.createdAt : new Date(),
+      };
     } finally {
       await rm(path, { force: true });
     }
